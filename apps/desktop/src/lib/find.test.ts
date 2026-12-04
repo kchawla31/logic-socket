@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildMatcher,
-  byteToCharIndex,
   childPath,
   clampIndex,
   FIND_LIMIT,
@@ -12,7 +11,6 @@ import {
   handoff,
   revealChain,
   utf8Length,
-  isDescendantPath,
   jsonMatches,
   nextIndex,
   prevIndex,
@@ -181,25 +179,6 @@ describe('childPath', () => {
   });
 });
 
-describe('isDescendantPath', () => {
-  it('returns true only when path is strictly inside ancestor at a . or [ boundary', () => {
-    expect(isDescendantPath('$.a.b', '$.a')).toBe(true);
-    expect(isDescendantPath('$.a[0]', '$.a')).toBe(true);
-    expect(isDescendantPath('$.a["x-y"]', '$.a')).toBe(true);
-    expect(isDescendantPath('$.a', '$')).toBe(true);
-    expect(isDescendantPath('$[0]', '$')).toBe(true);
-    expect(isDescendantPath('$["a-b"].c', '$["a-b"]')).toBe(true);
-  });
-
-  it('returns false for sibling prefixes and equal paths', () => {
-    expect(isDescendantPath('$.ab', '$.a')).toBe(false);
-    expect(isDescendantPath('$.a', '$.a')).toBe(false);
-    expect(isDescendantPath('$', '$')).toBe(false);
-    expect(isDescendantPath('$.slides[10]', '$.slides[1]')).toBe(false);
-    expect(isDescendantPath('$.b', '$.a')).toBe(false);
-  });
-});
-
 describe('jsonMatches', () => {
   const sample = {
     slideshow: {
@@ -347,32 +326,6 @@ describe('clampIndex and handoff', () => {
     expect(handoff(matches, 7)).toBe(1);
     expect(handoff(matches, 25)).toBe(2);
     expect(handoff([], 0)).toBe(-1);
-  });
-});
-
-describe('byteToCharIndex', () => {
-  it('maps ASCII, 2-byte, 3-byte, and 4-byte (surrogate pair) UTF-8 offsets to UTF-16 indices', () => {
-    const text = 'aé€😀b';
-    const enc = new TextEncoder();
-    // 'a' (1B, 1u) | 'é' (2B, 1u) | '€' (3B, 1u) | '😀' (4B, 2u) | 'b' (1B, 1u)
-    const boundaries = [
-      { charIdx: 0, bytes: 0 },
-      { charIdx: 1, bytes: 1 },
-      { charIdx: 2, bytes: 3 },
-      { charIdx: 3, bytes: 6 },
-      { charIdx: 5, bytes: 10 },
-      { charIdx: 6, bytes: 11 },
-    ];
-    for (const { charIdx, bytes } of boundaries) {
-      expect(enc.encode(text.slice(0, charIdx)).length).toBe(bytes);
-      expect(byteToCharIndex(text, bytes)).toBe(charIdx);
-    }
-
-    // Mid-character byte offset snaps to that character's start; out-of-range clamps.
-    expect(byteToCharIndex(text, 2)).toBe(1);
-    expect(byteToCharIndex(text, 8)).toBe(3);
-    expect(byteToCharIndex(text, -5)).toBe(0);
-    expect(byteToCharIndex(text, 999)).toBe(text.length);
   });
 });
 

@@ -98,16 +98,6 @@ export function childPath(parent: string, key: string, isArray: boolean): string
 }
 
 /**
- * True when `path` is strictly inside `ancestor`: it starts with it AND the next character
- * is `.` or `[`. So `$.ab` is not inside `$.a`.
- */
-export function isDescendantPath(path: string, ancestor: string): boolean {
-  if (!ancestor || path.length <= ancestor.length || !path.startsWith(ancestor)) return false;
-  const next = path[ancestor.length];
-  return next === '.' || next === '[';
-}
-
-/**
  * Depth-first, document-order walk of a parsed JSON value.
  * Keys are matched against the key text and primitives against JSON.stringify(v),
  * matching what JsonNode renders. `ancestors` holds every container path that
@@ -203,21 +193,6 @@ export function handoff(matches: readonly TextMatch[], charIndex: number): numbe
   if (matches.length === 0) return -1;
   const idx = matches.findIndex(m => m.from >= charIndex);
   return idx >= 0 ? idx : matches.length - 1;
-}
-
-/** Converts a UTF-8 byte offset inside `text` to a UTF-16 index. */
-export function byteToCharIndex(text: string, byteOffset: number): number {
-  if (byteOffset <= 0) return 0;
-  let bytes = 0;
-  let i = 0;
-  while (i < text.length && bytes < byteOffset) {
-    const cp = text.codePointAt(i)!;
-    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-    if (bytes + charBytes > byteOffset) break;
-    bytes += charBytes;
-    i += cp > 0xffff ? 2 : 1;
-  }
-  return i;
 }
 
 /** UTF-8 length of a string, for byte offsets into the full body. */

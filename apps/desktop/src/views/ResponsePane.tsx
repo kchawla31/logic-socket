@@ -162,6 +162,7 @@ export function ResponsePane({
   /** The Raw editor text. The matcher reads the same string so its indexes are editor positions. */
   const rawText = useMemo(() => (response ? (json !== undefined && prettyJson(response.bodyText)) || response.bodyText : ''), [response, json]);
   const previewMode = response ? previewModeOf(response, json, htmlPage, bodyPage) : 'empty';
+  const cookies = useMemo(() => (response?.headers ?? []).filter(h => h.name.toLowerCase() === 'set-cookie'), [response]);
 
   const target = useMemo<FindTarget>(() => {
     if (!response) return { kind: 'none', reason: '' };
@@ -192,7 +193,7 @@ export function ResponsePane({
       case 'headers':
         return { kind: 'rows', rows: response.headers.flatMap(h => [h.name, h.value]) };
       case 'cookies':
-        return { kind: 'rows', rows: response.headers.filter(h => h.name.toLowerCase() === 'set-cookie').map(c => c.value) };
+        return { kind: 'rows', rows: cookies.map(c => c.value) };
       case 'timeline':
         return { kind: 'rows', rows: response.timeline.map(t => t.text) };
       case 'console':
@@ -200,7 +201,7 @@ export function ResponsePane({
       default:
         return { kind: 'none', reason: "Search isn't available in this tab" };
     }
-  }, [response, tab, previewMode, bodyPage, htmlPage, rawText, json]);
+  }, [response, tab, previewMode, bodyPage, htmlPage, rawText, json, cookies]);
 
   const jsonEscapes = target.kind === 'json' || (target.kind === 'text' && target.json);
   const matcher = useMemo(
@@ -292,11 +293,12 @@ export function ResponsePane({
   const tests = response.testResults ?? [];
   const failedTests = tests.filter(t => !t.passed && !t.skipped).length;
   const consoleLines = response.console ?? [];
-  const cookies = response.headers.filter(h => h.name.toLowerCase() === 'set-cookie');
   const note = response.bodyTruncated ? truncatedResponseNote(response.bytes, response.contentType, Boolean(response.bodyImage)) : null;
   const authNote = authNoteFor(response);
   const searchable = tab !== 'timing' && tab !== 'tests';
   const textFind = { matches: result.text, active: find.active, scrollKey: find.nav };
+  /** The text a Preview text view or the Raw <pre> shows: the same string the find bar searched. */
+  const shownText = target.kind === 'text' ? target.text : '';
 
   const runBody = async (action: 'save' | 'open' | 'copy') => {
     if (bodyAction) return;
@@ -552,7 +554,7 @@ export function ResponsePane({
         {tab === 'preview' &&
           (previewMode === 'page' ? (
             <pre className="selectable p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">
-              <Highlighted text={bodyPage!.text} {...textFind} />
+              <Highlighted text={shownText} {...textFind} />
             </pre>
           ) : previewMode === 'image' ? (
             <div className="p-4">
@@ -573,24 +575,24 @@ export function ResponsePane({
           ) : previewMode === 'html' ? (
             <div className="max-w-xl p-4">
               <p className="text-[13px] break-words">
-                <Highlighted text={htmlPage!} {...textFind} />
+                <Highlighted text={shownText} {...textFind} />
               </p>
               <p className="mt-2 text-[12.5px] text-muted">This is an HTML page. The full source is in the Raw tab.</p>
             </div>
           ) : previewMode === 'excerpt' ? (
             <pre className="selectable p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">
-              <Highlighted text={responseExcerpt(response.bodyText)} {...textFind} />
+              <Highlighted text={shownText} {...textFind} />
             </pre>
           ) : previewMode === 'auth' ? (
             <div className="max-w-xl p-4">
               <pre className="selectable font-mono text-[12.5px] break-words whitespace-pre-wrap">
-                <Highlighted text={presentError(response.bodyText, 400)} {...textFind} />
+                <Highlighted text={shownText} {...textFind} />
               </pre>
               <p className="mt-2 text-[12.5px] text-muted">The full response is in the Raw tab.</p>
             </div>
           ) : previewMode === 'text' ? (
             <pre className="selectable p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">
-              <Highlighted text={response.bodyText} {...textFind} />
+              <Highlighted text={shownText} {...textFind} />
             </pre>
           ) : (
             <Empty title={note ? 'Nothing to preview' : 'Empty body'} />
@@ -599,7 +601,7 @@ export function ResponsePane({
           <div className="flex h-full flex-col">
             {bodyPage || response.bodyTruncated ? (
               <pre className="selectable min-h-0 flex-1 overflow-auto p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">
-                <Highlighted text={bodyPage ? bodyPage.text : response.bodyText} {...textFind} />
+                <Highlighted text={shownText} {...textFind} />
               </pre>
             ) : (
               <CodeEditor value={rawText} language={json !== undefined ? 'json' : 'text'} readOnly find={editorFind} onFindShortcut={find.openAndFocus} />
