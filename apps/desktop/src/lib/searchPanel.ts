@@ -8,8 +8,47 @@ import {
   SearchQuery,
   setSearchQuery,
 } from '@codemirror/search';
-import { EditorState, Facet } from '@codemirror/state';
-import { EditorView, type Panel, type ViewUpdate } from '@codemirror/view';
+import { EditorState, Facet, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
+import { Decoration, type DecorationSet, EditorView, type Panel, type ViewUpdate } from '@codemirror/view';
+
+export interface FindRange {
+  from: number;
+  to: number;
+}
+
+export interface FindMarksSpec {
+  ranges: readonly FindRange[];
+  active: number;
+}
+
+const findMark = Decoration.mark({ class: 'cm-ls-find' });
+const findActiveMark = Decoration.mark({ class: 'cm-ls-find cm-ls-find-active' });
+
+function buildFindDeco({ ranges, active }: FindMarksSpec, docLength: number): DecorationSet {
+  if (!ranges.length) return Decoration.none;
+  const builder = new RangeSetBuilder<Decoration>();
+  for (let i = 0; i < ranges.length; i += 1) {
+    const { from, to } = ranges[i];
+    if (from < 0 || to > docLength || from >= to) continue;
+    builder.add(from, to, i === active ? findActiveMark : findMark);
+  }
+  return builder.finish();
+}
+
+export const setFindMarks = StateEffect.define<FindMarksSpec>();
+
+export const findMarks = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    let next: DecorationSet | null = null;
+    for (const e of tr.effects) {
+      if (e.is(setFindMarks)) next = buildFindDeco(e.value, tr.newDoc.length);
+    }
+    if (next) return next;
+    return deco.map(tr.changes);
+  },
+  provide: f => EditorView.decorations.from(f),
+});
 
 /** JSON editors turn this on so a regex `\n` also matches the two characters in `\n`. */
 export const jsonSearchEscapes = Facet.define<boolean, boolean>({
