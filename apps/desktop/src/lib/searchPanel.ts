@@ -17,7 +17,9 @@ export interface FindRange {
 }
 
 export interface FindMarksSpec {
+  /** Match ranges in document order. Must already be sorted by `from` (then `to`); RangeSetBuilder throws on unsorted input. */
   ranges: readonly FindRange[];
+  /** Index into `ranges` of the active match, or -1 for none. */
   active: number;
 }
 

@@ -64,31 +64,6 @@ function collectMarks(state: EditorState): Array<{ from: number; to: number; cla
   return out;
 }
 
-it('findMarks', () => {
-  let state = EditorState.create({ doc: 'alpha beta alpha gamma alpha', extensions: [findMarks] });
-  expect(collectMarks(state)).toEqual([]);
-
-  state = state.update({
-    effects: setFindMarks.of({
-      ranges: [
-        { from: 0, to: 5 },
-        { from: 11, to: 16 },
-        { from: 23, to: 28 },
-      ],
-      active: 1,
-    }),
-  }).state;
-
-  expect(collectMarks(state)).toEqual([
-    { from: 0, to: 5, className: 'cm-ls-find' },
-    { from: 11, to: 16, className: 'cm-ls-find cm-ls-find-active' },
-    { from: 23, to: 28, className: 'cm-ls-find' },
-  ]);
-
-  state = state.update({ effects: setFindMarks.of({ ranges: [], active: -1 }) }).state;
-  expect(collectMarks(state)).toEqual([]);
-});
-
 describe('findMarks', () => {
   it('starts empty and creates decorations when setFindMarks is dispatched', () => {
     let state = EditorState.create({ doc: 'alpha beta alpha gamma alpha', extensions: [findMarks] });
@@ -174,5 +149,22 @@ describe('findMarks', () => {
     }).state;
 
     expect(collectMarks(state)).toEqual([{ from: 0, to: 2, className: 'cm-ls-find cm-ls-find-active' }]);
+  });
+
+  it('adds decorations in from-order, which RangeSetBuilder requires of the caller', () => {
+    let state = EditorState.create({ doc: 'aaa bbb ccc', extensions: [findMarks] });
+    const ranges = [
+      { from: 0, to: 3 },
+      { from: 4, to: 7 },
+      { from: 8, to: 11 },
+    ];
+    expect(ranges.map(r => r.from)).toEqual([...ranges.map(r => r.from)].sort((a, b) => a - b));
+
+    state = state.update({ effects: setFindMarks.of({ ranges, active: 2 }) }).state;
+    expect(collectMarks(state)).toEqual([
+      { from: 0, to: 3, className: 'cm-ls-find' },
+      { from: 4, to: 7, className: 'cm-ls-find' },
+      { from: 8, to: 11, className: 'cm-ls-find cm-ls-find-active' },
+    ]);
   });
 });
