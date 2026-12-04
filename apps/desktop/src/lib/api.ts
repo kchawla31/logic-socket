@@ -408,6 +408,17 @@ export interface BodyPage {
   text: string;
 }
 
+/** A match in the full body, with the page that contains it (load it with `responseSlice(pageOffset)`). */
+export interface FindHit {
+  /** Byte offsets of the match in the full body. */
+  offset: number;
+  end: number;
+  pageOffset: number;
+  /** UTF-16 indices of the match in that page's text. */
+  charIndex: number;
+  charEnd: number;
+}
+
 export interface ResponseSummary {
   id: string;
   created: number;
@@ -720,6 +731,8 @@ export const api = {
   responseOpen: (id: string) => invoke<string>('response_open', { id }),
   responseSlice: (id: string, offset: number) => invoke<BodyPage>('response_slice', { id, offset }),
   responseCopyText: (id: string) => invoke<string>('response_copy_text', { id }),
+  responseFind: (id: string, pattern: string, caseSensitive: boolean, from: number, backwards: boolean) =>
+    invoke<FindHit | null>('response_find', { id, pattern, caseSensitive, from, backwards }),
   responseClear: (requestId: string) => invoke<void>('response_clear', { requestId }),
   envList: (workspaceId: string) => invoke<EnvList>('env_list', { workspaceId }),
   envCreate: (workspaceId: string, name: string) => invoke<Environment>('env_create', { workspaceId, name }),

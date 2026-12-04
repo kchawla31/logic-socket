@@ -1,9 +1,25 @@
-import { AlertTriangle, CheckCircle2, CircleSlash, Download, History, Send, Trash2, XCircle } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, CheckCircle2, CircleSlash, Download, History, Search, Send, Trash2, XCircle } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { CodeEditor, JsonTree } from '../components/editors';
-import { Button, CopyButton, Empty, IconButton, Kbd, Select, Tabs, useToast } from '../components/ui';
+import { CodeEditor, type JsonFind, JsonTree } from '../components/editors';
+import { Button, CopyButton, Empty, Highlighted, IconButton, Kbd, Select, Tabs, useToast } from '../components/ui';
 import { api, errorText, type BodyPage, type ResponseSummary, type ResponseView } from '../lib/api';
+import {
+  buildMatcher,
+  clampIndex,
+  FIND_LIMIT,
+  findAll,
+  findInRows,
+  findPattern,
+  handoff,
+  type JsonMatch,
+  jsonMatches,
+  nextIndex,
+  prevIndex,
+  revealChain,
+  type TextMatch,
+  utf8Length,
+} from '../lib/find';
 import {
   bodyWindowLabel,
   cn,
@@ -20,6 +36,58 @@ import {
   timeAgo,
   truncatedResponseNote,
 } from '../lib/utils';
+import { ResponseFindBar, useResponseFind } from './ResponseFind';
+
+/** Window event the command palette sends to open the response find bar. */
+export const FIND_IN_RESPONSE_EVENT = 'ls:find-response';
+
+function authNoteFor(response: ResponseView): string | null {
+  return response.statusCode === 401
+    ? 'Authorization failed. Check the Auth tab and the token or API key in the active environment.'
+    : response.statusCode === 403
+      ? 'The server refused this request. The credentials may not be allowed to do this.'
+      : null;
+}
+
+type PreviewMode = 'page' | 'image' | 'json' | 'html' | 'excerpt' | 'auth' | 'text' | 'empty';
+
+/** What the Preview tab shows. The renderer and the find bar both read this. */
+function previewModeOf(response: ResponseView, json: unknown, page: string | null, bodyPage: BodyPage | null): PreviewMode {
+  if (bodyPage) return 'page';
+  if (response.bodyImage) return 'image';
+  if (json !== undefined) return 'json';
+  if (page) return 'html';
+  if (response.bodyTruncated && response.bodyText) return 'excerpt';
+  if (!response.bodyText) return 'empty';
+  return authNoteFor(response) && response.bodyText.length > 400 ? 'auth' : 'text';
+}
+
+/**
+ * What the find bar searches in the current tab. `window` says where a text sits in the
+ * full body: 'page' is the loaded page, 'prefix' starts at byte 0, null is not part of the body.
+ */
+type FindTarget =
+  | { kind: 'none'; reason: string }
+  | { kind: 'text'; text: string; json: boolean; window: 'page' | 'prefix' | null }
+  | { kind: 'rows'; rows: string[] }
+  | { kind: 'json' }
+  | { kind: 'console' };
+
+interface FindResult {
+  total: number;
+  error: string | null;
+  text?: TextMatch[];
+  rows?: { perRow: TextMatch[][]; offsets: number[] };
+  json?: { matches: JsonMatch[]; ancestors: Set<string> };
+}
+
+const noResult: FindResult = { total: 0, error: null };
+
+/** Highlighted props for row `r` of a `findInRows` result. */
+function rowFind(rows: FindResult['rows'], r: number, active: number) {
+  if (!rows) return {};
+  return { matches: rows.perRow[r], active: active - rows.offsets[r] };
+}
 
 export function ResponsePane({
   requestId,
@@ -40,20 +108,167 @@ export function ResponsePane({
   const [downloadPath, setDownloadPath] = useState<string | null>(null);
   const [bodyPage, setBodyPage] = useState<BodyPage | null>(null);
   const [bodyAction, setBodyAction] = useState<'save' | 'open' | 'copy' | null>(null);
+  const find = useResponseFind();
+  const paneRef = useRef<HTMLDivElement>(null);
+  const [consoleTotal, setConsoleTotal] = useState(0);
+  const [searchingFull, setSearchingFull] = useState(false);
+  const [fullMiss, setFullMiss] = useState(false);
+  const [fullAvailable, setFullAvailable] = useState(true);
 
   useEffect(() => {
     api.responseList(requestId).then(setHistory).catch(() => setHistory([]));
   }, [requestId, response?.id]);
 
+  const { go: findGo, openAndFocus } = find;
   useEffect(() => {
     setDownloadPath(null);
     setBodyPage(null);
-  }, [response?.id]);
+    findGo(0);
+  }, [response?.id, findGo]);
+
+  useEffect(() => {
+    const onFind = () => openAndFocus();
+    window.addEventListener(FIND_IN_RESPONSE_EVENT, onFind);
+    return () => window.removeEventListener(FIND_IN_RESPONSE_EVENT, onFind);
+  }, [openAndFocus]);
+
+  // The read-only Raw editor cancels mouse-down, so a click there focuses nothing. Mod-F
+  // with nothing focused still opens the bar when the last click was in this pane.
+  useEffect(() => {
+    let lastClickInside = false;
+    const onDown = (e: MouseEvent) => {
+      lastClickInside = !!paneRef.current?.contains(e.target as Node);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      const nothingFocused = !document.activeElement || document.activeElement === document.body;
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f' && !e.defaultPrevented && nothingFocused && lastClickInside) {
+        e.preventDefault();
+        openAndFocus();
+      }
+    };
+    document.addEventListener('mousedown', onDown, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [openAndFocus]);
 
   const json = useMemo(
     () => (response ? responseJson(response.bodyText, response.contentType, response.bodyTruncated) : undefined),
     [response],
   );
+  const htmlPage = useMemo(() => (response ? htmlExcerpt(response.bodyText, response.contentType) : null), [response]);
+  /** The Raw editor text. The matcher reads the same string so its indexes are editor positions. */
+  const rawText = useMemo(() => (response ? (json !== undefined && prettyJson(response.bodyText)) || response.bodyText : ''), [response, json]);
+  const previewMode = response ? previewModeOf(response, json, htmlPage, bodyPage) : 'empty';
+
+  const target = useMemo<FindTarget>(() => {
+    if (!response) return { kind: 'none', reason: '' };
+    switch (tab) {
+      case 'preview':
+        switch (previewMode) {
+          case 'page':
+            return { kind: 'text', text: bodyPage!.text, json: false, window: 'page' };
+          case 'image':
+            return { kind: 'none', reason: "Search isn't available for images" };
+          case 'json':
+            return { kind: 'json' };
+          case 'html':
+            return { kind: 'text', text: htmlPage!, json: false, window: null };
+          case 'excerpt':
+            return { kind: 'text', text: responseExcerpt(response.bodyText), json: false, window: 'prefix' };
+          case 'auth':
+            return { kind: 'text', text: presentError(response.bodyText, 400), json: false, window: null };
+          case 'text':
+            return { kind: 'text', text: response.bodyText, json: false, window: null };
+          default:
+            return { kind: 'text', text: '', json: false, window: null };
+        }
+      case 'raw':
+        if (bodyPage) return { kind: 'text', text: bodyPage.text, json: false, window: 'page' };
+        if (response.bodyTruncated) return { kind: 'text', text: response.bodyText, json: false, window: 'prefix' };
+        return { kind: 'text', text: rawText, json: json !== undefined, window: null };
+      case 'headers':
+        return { kind: 'rows', rows: response.headers.flatMap(h => [h.name, h.value]) };
+      case 'cookies':
+        return { kind: 'rows', rows: response.headers.filter(h => h.name.toLowerCase() === 'set-cookie').map(c => c.value) };
+      case 'timeline':
+        return { kind: 'rows', rows: response.timeline.map(t => t.text) };
+      case 'console':
+        return { kind: 'console' };
+      default:
+        return { kind: 'none', reason: "Search isn't available in this tab" };
+    }
+  }, [response, tab, previewMode, bodyPage, htmlPage, rawText, json]);
+
+  const jsonEscapes = target.kind === 'json' || (target.kind === 'text' && target.json);
+  const matcher = useMemo(
+    () => (find.open && target.kind !== 'none' ? buildMatcher(find.debounced, jsonEscapes) : null),
+    [find.open, find.debounced, jsonEscapes, target.kind],
+  );
+  const re = matcher instanceof RegExp ? matcher : null;
+
+  const result = useMemo<FindResult>(() => {
+    if (matcher && !(matcher instanceof RegExp)) return { ...noResult, error: matcher.error };
+    if (!re) return noResult;
+    switch (target.kind) {
+      case 'text': {
+        const text = findAll(re, target.text);
+        return { total: text.length, error: null, text };
+      }
+      case 'rows': {
+        const { perRow, offsets, total } = findInRows(re, target.rows);
+        return { total, error: null, rows: { perRow, offsets } };
+      }
+      case 'json': {
+        const found = jsonMatches(json, re);
+        return { total: found.matches.length, error: null, json: found };
+      }
+      default:
+        return noResult;
+    }
+  }, [matcher, re, target, json]);
+
+  const total = target.kind === 'console' ? consoleTotal : result.total;
+  const capped = total >= FIND_LIMIT;
+  const partial = !!response && target.kind === 'text' && target.window !== null && !!(bodyPage || response.bodyTruncated) && !response.bodyMissing;
+
+  const { active: findActive, setActive: setFindActive } = find;
+  useEffect(() => {
+    const clamped = clampIndex(findActive, total);
+    if (clamped !== findActive) setFindActive(clamped);
+  }, [total, findActive, setFindActive]);
+
+  useEffect(() => setFullMiss(false), [find.debounced, find.active, tab]);
+
+  const jsonFind = useMemo<JsonFind | null>(() => {
+    if (!result.json) return null;
+    const byPath: JsonFind['byPath'] = new Map();
+    result.json.matches.forEach((m, i) => {
+      let entry = byPath.get(m.path);
+      if (!entry) byPath.set(m.path, (entry = { key: [], value: [] }));
+      entry[m.part].push({ from: m.from, to: m.to, i });
+    });
+    const activeMatch = result.json.matches[find.active];
+    return {
+      byPath,
+      ancestors: result.json.ancestors,
+      active: find.active,
+      reveal: activeMatch ? revealChain(json, activeMatch.path) : new Map(),
+      nav: find.nav,
+    };
+  }, [result.json, find.active, find.nav, json]);
+
+  const editorFind = useMemo(
+    () => (target.kind === 'text' && !partial && tab === 'raw' ? { ranges: result.text ?? [], active: find.active, nav: find.nav } : undefined),
+    [target.kind, partial, tab, result.text, find.active, find.nav],
+  );
+
+  const closeFind = useCallback(() => {
+    find.setOpen(false);
+    paneRef.current?.focus({ preventScroll: true });
+  }, [find]);
 
   if (sending && !response) {
     return (
@@ -78,14 +293,10 @@ export function ResponsePane({
   const failedTests = tests.filter(t => !t.passed && !t.skipped).length;
   const consoleLines = response.console ?? [];
   const cookies = response.headers.filter(h => h.name.toLowerCase() === 'set-cookie');
-  const page = htmlExcerpt(response.bodyText, response.contentType);
   const note = response.bodyTruncated ? truncatedResponseNote(response.bytes, response.contentType, Boolean(response.bodyImage)) : null;
-  const authNote =
-    response.statusCode === 401
-      ? 'Authorization failed. Check the Auth tab and the token or API key in the active environment.'
-      : response.statusCode === 403
-        ? 'The server refused this request. The credentials may not be allowed to do this.'
-        : null;
+  const authNote = authNoteFor(response);
+  const searchable = tab !== 'timing' && tab !== 'tests';
+  const textFind = { matches: result.text, active: find.active, scrollKey: find.nav };
 
   const runBody = async (action: 'save' | 'open' | 'copy') => {
     if (bodyAction) return;
@@ -115,26 +326,77 @@ export function ResponsePane({
     }
   };
 
-  const loadPage = async (offset: number) => {
+  const loadPage = async (offset: number): Promise<BodyPage> => {
     const next = await api.responseSlice(response.id, offset);
     setBodyPage(next);
     setTab('raw');
+    return next;
   };
 
-  const seekPage = async (offset: number) => {
-    if (bodyAction) return;
+  /** Load the page at `offset` in Raw. Null when another body action is running or the load failed. */
+  const seekPage = async (offset: number): Promise<BodyPage | null> => {
+    if (bodyAction) return null;
     setBodyAction('open');
     try {
-      await loadPage(offset);
+      return await loadPage(offset);
     } catch (err) {
       toast(errorText(err), 'error');
+      return null;
     } finally {
       setBodyAction(null);
     }
   };
 
+  /** Find the next (or previous) match in the full body, load its page in Raw and make it active. */
+  const searchFull = async (backwards: boolean) => {
+    if (target.kind !== 'text' || target.window === null || searchingFull || bodyAction) return;
+    const pattern = findPattern(find.debounced, false);
+    if (!pattern) return;
+    // Without a loaded page the shown text is a lossy decode of the body's start, so an
+    // invalid byte there can push this start a few bytes late. A loaded page is exact.
+    const from = backwards ? (bodyPage?.offset ?? 0) : bodyPage ? bodyPage.nextOffset : utf8Length(target.text);
+    setSearchingFull(true);
+    try {
+      const hit = await api.responseFind(response.id, pattern, find.debounced.caseSensitive, from, backwards);
+      if (!hit) {
+        toast('No more matches in the full response');
+        setFullMiss(true);
+        return;
+      }
+      const page = await seekPage(hit.pageOffset);
+      if (!page || !re) return;
+      find.go(Math.max(0, handoff(findAll(re, page.text), hit.charIndex)));
+    } catch (err) {
+      const message = errorText(err);
+      if (/response_find.*not found|unknown command/i.test(message)) setFullAvailable(false);
+      toast(message, 'error');
+    } finally {
+      setSearchingFull(false);
+    }
+  };
+
+  const fullSearch = partial && fullAvailable;
+  const step = (dir: 1 | -1) => {
+    const next = (dir === 1 ? nextIndex : prevIndex)(find.active, total, fullSearch);
+    if (next === 'handoff') void searchFull(dir === -1);
+    else find.go(next);
+  };
+
   return (
-    <div className={cn('flex h-full min-h-0 min-w-0 flex-col', sending && 'opacity-60')}>
+    <div
+      ref={paneRef}
+      tabIndex={-1}
+      className={cn('flex h-full min-h-0 min-w-0 flex-col outline-none', sending && 'opacity-60')}
+      onMouseDown={e => {
+        if (!(e.target as Element).closest('button,input,textarea,select,[contenteditable]')) paneRef.current?.focus({ preventScroll: true });
+      }}
+      onKeyDown={e => {
+        if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+          e.preventDefault();
+          find.openAndFocus();
+        }
+      }}
+    >
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-app px-3">
         {response.error ? (
           <span className={cn('shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[12px] font-semibold', statusTone(0))}>Error</span>
@@ -242,7 +504,10 @@ export function ResponsePane({
       )}
       <Tabs
         value={tab}
-        onChange={setTab}
+        onChange={id => {
+          setTab(id);
+          find.go(0);
+        }}
         tabs={[
           { id: 'preview', label: 'Preview' },
           { id: 'raw', label: 'Raw' },
@@ -254,46 +519,79 @@ export function ResponsePane({
           { id: 'timing', label: 'Timing' },
         ]}
         right={
-          tab === 'raw' || tab === 'preview' ? (
-            <CopyButton text={bodyPage?.text ?? response.bodyText} label={response.bodyTruncated ? 'Copy shown text' : 'Copy body'} />
-          ) : undefined
+          <>
+            {searchable && (
+              <IconButton label={`Find (${modKey()} F)`} onClick={find.openAndFocus}>
+                <Search className="size-3.5" />
+              </IconButton>
+            )}
+            {(tab === 'raw' || tab === 'preview') && (
+              <CopyButton text={bodyPage?.text ?? response.bodyText} label={response.bodyTruncated ? 'Copy shown text' : 'Copy body'} />
+            )}
+          </>
         }
       />
+      {find.open && (
+        <ResponseFindBar
+          find={find}
+          total={total}
+          capped={capped}
+          partial={partial}
+          error={result.error}
+          noMatch={fullMiss || (!!find.debounced.text && !result.error && total === 0)}
+          disabled={target.kind === 'none' ? target.reason || "Search isn't available in this tab" : undefined}
+          searchingFull={searchingFull}
+          onNext={() => step(1)}
+          onPrev={() => step(-1)}
+          onFullNext={fullSearch ? () => void searchFull(false) : undefined}
+          onFullPrev={fullSearch ? () => void searchFull(true) : undefined}
+          onClose={closeFind}
+        />
+      )}
       <div className="min-h-0 flex-1 overflow-auto">
-        {tab === 'preview' && bodyPage ? (
-          <pre className="selectable p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">{bodyPage.text}</pre>
-        ) : tab === 'preview' &&
-          (response.bodyImage ? (
+        {tab === 'preview' &&
+          (previewMode === 'page' ? (
+            <pre className="selectable p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">
+              <Highlighted text={bodyPage!.text} {...textFind} />
+            </pre>
+          ) : previewMode === 'image' ? (
             <div className="p-4">
               <img alt="Response" className="max-w-full" src={`data:${response.contentType};base64,${response.bodyImage}`} />
             </div>
-          ) : json !== undefined ? (
+          ) : previewMode === 'json' ? (
             <div className="p-3">
               <JsonTree
                 value={json}
                 defaultOpen={jsonTreeOpenDepth(response.bodyText.length)}
+                find={jsonFind}
                 onPath={p => {
                   navigator.clipboard?.writeText(p);
                   toast(`Copied ${p}`);
                 }}
               />
             </div>
-          ) : page ? (
+          ) : previewMode === 'html' ? (
             <div className="max-w-xl p-4">
-              <p className="text-[13px] break-words">{page}</p>
+              <p className="text-[13px] break-words">
+                <Highlighted text={htmlPage!} {...textFind} />
+              </p>
               <p className="mt-2 text-[12.5px] text-muted">This is an HTML page. The full source is in the Raw tab.</p>
             </div>
-          ) : response.bodyTruncated && response.bodyText ? (
-            <pre className="selectable p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">{responseExcerpt(response.bodyText)}</pre>
-          ) : response.bodyText ? (
-            authNote && response.bodyText.length > 400 ? (
-              <div className="max-w-xl p-4">
-                <pre className="selectable font-mono text-[12.5px] break-words whitespace-pre-wrap">{presentError(response.bodyText, 400)}</pre>
-                <p className="mt-2 text-[12.5px] text-muted">The full response is in the Raw tab.</p>
-              </div>
-            ) : (
-              <pre className="selectable p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">{response.bodyText}</pre>
-            )
+          ) : previewMode === 'excerpt' ? (
+            <pre className="selectable p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">
+              <Highlighted text={responseExcerpt(response.bodyText)} {...textFind} />
+            </pre>
+          ) : previewMode === 'auth' ? (
+            <div className="max-w-xl p-4">
+              <pre className="selectable font-mono text-[12.5px] break-words whitespace-pre-wrap">
+                <Highlighted text={presentError(response.bodyText, 400)} {...textFind} />
+              </pre>
+              <p className="mt-2 text-[12.5px] text-muted">The full response is in the Raw tab.</p>
+            </div>
+          ) : previewMode === 'text' ? (
+            <pre className="selectable p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">
+              <Highlighted text={response.bodyText} {...textFind} />
+            </pre>
           ) : (
             <Empty title={note ? 'Nothing to preview' : 'Empty body'} />
           ))}
@@ -301,14 +599,10 @@ export function ResponsePane({
           <div className="flex h-full flex-col">
             {bodyPage || response.bodyTruncated ? (
               <pre className="selectable min-h-0 flex-1 overflow-auto p-3 font-mono text-[12.5px] break-all whitespace-pre-wrap">
-                {bodyPage ? bodyPage.text : response.bodyText}
+                <Highlighted text={bodyPage ? bodyPage.text : response.bodyText} {...textFind} />
               </pre>
             ) : (
-              <CodeEditor
-                value={(json !== undefined && prettyJson(response.bodyText)) || response.bodyText}
-                language={json !== undefined ? 'json' : 'text'}
-                readOnly
-              />
+              <CodeEditor value={rawText} language={json !== undefined ? 'json' : 'text'} readOnly find={editorFind} onFindShortcut={find.openAndFocus} />
             )}
           </div>
         )}
@@ -317,8 +611,12 @@ export function ResponsePane({
             <tbody>
               {response.headers.map((h, i) => (
                 <tr key={i} className="border-b border-app align-top">
-                  <td className="w-1/3 px-3 py-1.5 font-mono font-medium text-violet-700 dark:text-violet-300">{h.name}</td>
-                  <td className="px-3 py-1.5 font-mono break-all">{h.value}</td>
+                  <td className="w-1/3 px-3 py-1.5 font-mono font-medium text-violet-700 dark:text-violet-300">
+                    <Highlighted text={h.name} {...rowFind(result.rows, 2 * i, find.active)} scrollKey={find.nav} />
+                  </td>
+                  <td className="px-3 py-1.5 font-mono break-all">
+                    <Highlighted text={h.value} {...rowFind(result.rows, 2 * i + 1, find.active)} scrollKey={find.nav} />
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -329,7 +627,7 @@ export function ResponsePane({
             <div className="selectable divide-y divide-[var(--border)] font-mono text-[12.5px]">
               {cookies.map((c, i) => (
                 <div key={i} className="px-3 py-2 break-all">
-                  {c.value}
+                  <Highlighted text={c.value} {...rowFind(result.rows, i, find.active)} scrollKey={find.nav} />
                 </div>
               ))}
             </div>
@@ -350,14 +648,16 @@ export function ResponsePane({
                 )}
               >
                 {t.kind === 'header-out' ? '> ' : t.kind === 'header-in' ? '< ' : t.kind === 'info' ? '* ' : ''}
-                {t.text}
+                <Highlighted text={t.text} {...rowFind(result.rows, i, find.active)} scrollKey={find.nav} />
               </div>
             ))}
           </div>
         )}
         {tab === 'timing' && <TimingChart response={response} />}
         {tab === 'tests' && <TestsView response={response} />}
-        {tab === 'console' && <ConsoleView response={response} />}
+        {tab === 'console' && (
+          <ConsoleView response={response} query={target.kind === 'console' ? re : null} active={find.active} nav={find.nav} onTotal={setConsoleTotal} />
+        )}
       </div>
     </div>
   );
@@ -538,9 +838,25 @@ function TestsView({ response }: { response: ResponseView }) {
   );
 }
 
-function ConsoleView({ response }: { response: ResponseView }) {
+/** Console lines. The find query searches only the lines the level filter shows, and reports their count. */
+function ConsoleView({
+  response,
+  query,
+  active,
+  nav,
+  onTotal,
+}: {
+  response: ResponseView;
+  query: RegExp | null;
+  active: number;
+  nav: number;
+  onTotal: (total: number) => void;
+}) {
   const [level, setLevel] = useState('all');
-  const lines = (response.console ?? []).filter(l => level === 'all' || l.level === level);
+  const lines = useMemo(() => (response.console ?? []).filter(l => level === 'all' || l.level === level), [response.console, level]);
+  const found = useMemo(() => (query ? findInRows(query, lines.map(l => l.text)) : null), [query, lines]);
+  useEffect(() => onTotal(found?.total ?? 0), [found, onTotal]);
+  useEffect(() => () => onTotal(0), [onTotal]);
   if (!(response.console ?? []).length) return <Empty title="Console is empty">Output from console.log() in scripts appears here.</Empty>;
   const tone: Record<string, string> = {
     error: 'text-rose-700 dark:text-rose-400',
@@ -566,7 +882,9 @@ function ConsoleView({ response }: { response: ResponseView }) {
           <div key={i} className="flex gap-3 border-b border-app px-3 py-1">
             <span className="shrink-0 text-muted">{new Date(l.timestampMs).toLocaleTimeString([], { hour12: false })}</span>
             <span className={cn('w-10 shrink-0 uppercase', tone[l.level])}>{l.level}</span>
-            <span className={cn('min-w-0 flex-1 whitespace-pre-wrap break-all', tone[l.level])}>{l.text}</span>
+            <span className={cn('min-w-0 flex-1 whitespace-pre-wrap break-all', tone[l.level])}>
+              <Highlighted text={l.text} {...rowFind(found ?? undefined, i, active)} scrollKey={nav} />
+            </span>
             <span className="shrink-0 text-[11px] text-muted">{l.source}</span>
           </div>
         ))}

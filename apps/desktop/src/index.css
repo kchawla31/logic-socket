@@ -93,6 +93,9 @@ input, textarea, [contenteditable], .cm-editor, pre, code, .selectable { user-se
 /* WKWebView drops custom drag data when the document disables selection. Keep element drags alive. */
 [draggable='true'] { -webkit-user-drag: element; }
 ::selection { background: var(--accent-soft); }
+/* Response find bar matches. Same colours as .cm-ls-find in the editor theme. */
+mark.find-mark { background: color-mix(in srgb, var(--accent) 24%, transparent); color: inherit; border-radius: 2px; }
+mark.find-mark[data-find-active] { background: color-mix(in srgb, var(--accent) 55%, transparent); outline: 1px solid var(--accent); }
 @layer base {
   *:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 }

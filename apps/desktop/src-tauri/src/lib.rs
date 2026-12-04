@@ -771,7 +771,6 @@ async fn response_find(
     backwards: bool,
 ) -> CmdResult<Option<FindHit>> {
     let source = resolve_find_source(&state, &id)?;
-    drop(state);
     tauri::async_runtime::spawn_blocking(move || {
         find_in_source(&source, &pattern, case_sensitive, from, backwards)
     })

@@ -10,6 +10,8 @@ import {
   findInRows,
   findPattern,
   handoff,
+  revealChain,
+  utf8Length,
   isDescendantPath,
   jsonMatches,
   nextIndex,
@@ -371,5 +373,40 @@ describe('byteToCharIndex', () => {
     expect(byteToCharIndex(text, 8)).toBe(3);
     expect(byteToCharIndex(text, -5)).toBe(0);
     expect(byteToCharIndex(text, 999)).toBe(text.length);
+  });
+});
+
+describe('utf8Length', () => {
+  it('counts UTF-8 bytes, not UTF-16 units', () => {
+    expect(utf8Length('abc')).toBe(3);
+    expect(utf8Length('héllo')).toBe(6);
+    expect(utf8Length('€')).toBe(3);
+    expect(utf8Length('😀')).toBe(4);
+  });
+});
+
+describe('revealChain', () => {
+  const value = { slideshow: { 'a-b': 1, slides: Array.from({ length: 300 }, (_, i) => ({ title: `t${i}` })) } };
+
+  it('gives the child index of each container down to the path', () => {
+    const chain = revealChain(value, '$.slideshow.slides[250].title');
+    expect([...chain]).toEqual([
+      ['$', 0],
+      ['$.slideshow', 1],
+      ['$.slideshow.slides', 250],
+      ['$.slideshow.slides[250]', 0],
+    ]);
+  });
+
+  it('follows bracketed keys', () => {
+    expect([...revealChain(value, '$.slideshow["a-b"]')]).toEqual([
+      ['$', 0],
+      ['$.slideshow', 0],
+    ]);
+  });
+
+  it('stops at a primitive or the root', () => {
+    expect(revealChain(value, '$').size).toBe(0);
+    expect(revealChain(42, '$.x').size).toBe(0);
   });
 });

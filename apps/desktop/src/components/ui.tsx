@@ -4,6 +4,7 @@ import {
   createContext,
   type InputHTMLAttributes,
   type ReactNode,
+  type Ref,
   type SelectHTMLAttributes,
   useCallback,
   useContext,
@@ -12,6 +13,7 @@ import {
   useState,
 } from 'react';
 
+import type { TextMatch } from '../lib/find';
 import { cn } from '../lib/utils';
 
 type Variant = 'primary' | 'secondary' | 'ghost' | 'danger';
@@ -65,7 +67,7 @@ export function IconButton({
   );
 }
 
-export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputElement>) {
+export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputElement> & { ref?: Ref<HTMLInputElement> }) {
   return (
     <input
       {...rest}
@@ -374,6 +376,33 @@ export function CopyButton({ text, label = 'Copy' }: { text: string; label?: str
       {done ? 'Copied' : label}
     </Button>
   );
+}
+
+/**
+ * Text with find matches wrapped in <mark>. `active` is an index into `matches`
+ * (-1 for none). The active mark scrolls into view when it appears or `scrollKey` changes.
+ */
+export function Highlighted({ text, matches, active = -1, scrollKey }: { text: string; matches?: TextMatch[]; active?: number; scrollKey?: number }) {
+  const ref = useRef<HTMLElement>(null);
+  const hasActive = !!matches && active >= 0 && active < matches.length;
+  useEffect(() => {
+    if (hasActive) ref.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [hasActive, active, scrollKey]);
+  if (!matches?.length) return <>{text}</>;
+  const parts: ReactNode[] = [];
+  let at = 0;
+  matches.forEach((m, i) => {
+    if (m.from < at || m.to > text.length) return;
+    if (m.from > at) parts.push(text.slice(at, m.from));
+    parts.push(
+      <mark key={i} ref={i === active ? ref : undefined} className="find-mark" data-find-active={i === active || undefined}>
+        {text.slice(m.from, m.to)}
+      </mark>,
+    );
+    at = m.to;
+  });
+  if (at < text.length) parts.push(text.slice(at));
+  return <>{parts}</>;
 }
 
 // ---- in-app confirm / prompt (native dialogs are unreliable in WKWebView)

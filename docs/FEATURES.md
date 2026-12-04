@@ -46,6 +46,7 @@ Where each capability lives in the code, and the phase that delivered it. Phase:
 | Redirects (global/on/off), timeout, TLS validation, proxy | http::Options | 1 (proxy 4 ✅) |
 | Timing breakdown (DNS, connect, TLS, TTFB, download) | http::timing | 1 |
 | Timeline (verbose request/response log) | http::timeline | 1 |
+| Response find bar (⌘F / Ctrl+F, or "Find in response" in the command palette): case, regex and whole-word search in Preview (JSON tree expands to matches), Raw, Headers, Cookies, Timeline and Console. A truncated or paged body counts matches "in this part", and Search full response jumps to the next or previous match anywhere in the body | desktop ResponseFind + `response_find` | 0.1.13 |
 | SSE / event-stream requests | realtime::sse | 4 ✅ |
 | Concurrent requests | engine::send_many (bounded) | 1 |
 

@@ -1,17 +1,19 @@
 import { javascript } from '@codemirror/lang-javascript';
 import { editorTheme } from '../lib/editorTheme';
 import { json } from '@codemirror/lang-json';
-import { jsonSearchEscapes } from '../lib/searchPanel';
+import { findMarks, jsonSearchEscapes, setFindMarks } from '../lib/searchPanel';
 import { variableExtensions } from '../lib/varEditor';
-import { EditorView } from '@codemirror/view';
+import { Prec } from '@codemirror/state';
+import { EditorView, keymap } from '@codemirror/view';
 import CodeMirror from '@uiw/react-codemirror';
 import { Plus, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 
 import type { KeyValue } from '../lib/api';
+import { childPath, type TextMatch } from '../lib/find';
 import { cn, kvFromText, kvToText } from '../lib/utils';
-import { CopyButton, Toggle } from './ui';
+import { CopyButton, Highlighted, Toggle } from './ui';
 import { useContextVars, VarInput } from './VarInput';
 
 export function useDark(): boolean {
@@ -32,6 +34,8 @@ export function CodeEditor({
   className,
   placeholder,
   contextId,
+  find,
+  onFindShortcut,
 }: {
   value: string;
   onChange?: (v: string) => void;
@@ -41,18 +45,56 @@ export function CodeEditor({
   placeholder?: string;
   /** When set, `${` inserts a variable from this request or folder. */
   contextId?: string;
+  /** Matches from an outside find bar. `nav` changes each time the active match should scroll into view. */
+  find?: { ranges: TextMatch[]; active: number; nav: number };
+  /** When set, Mod-F calls this instead of opening the editor's own search panel. */
+  onFindShortcut?: () => void;
 }) {
   const vars = useContextVars(contextId);
+  const [view, setView] = useState<EditorView | null>(null);
+  const shortcut = useRef(onFindShortcut);
+  shortcut.current = onFindShortcut;
+  const hasShortcut = !!onFindShortcut;
   const extensions = useMemo(() => {
-    const ext = [EditorView.lineWrapping, jsonSearchEscapes.of(language === 'json')];
+    const ext = [EditorView.lineWrapping, jsonSearchEscapes.of(language === 'json'), findMarks];
     if (language === 'json') ext.push(json());
     if (language === 'javascript') ext.push(javascript());
     if (contextId) ext.push(variableExtensions(vars));
+    if (hasShortcut) {
+      ext.push(
+        Prec.highest(
+          keymap.of([
+            {
+              key: 'Mod-f',
+              run: () => {
+                shortcut.current?.();
+                return true;
+              },
+            },
+          ]),
+        ),
+      );
+    }
     return ext;
-  }, [language, contextId, vars]);
+  }, [language, contextId, vars, hasShortcut]);
+
+  useEffect(() => {
+    if (!view) return;
+    const ranges = find?.ranges ?? [];
+    const active = find?.active ?? -1;
+    const target = ranges[active];
+    view.dispatch({
+      effects: [
+        setFindMarks.of({ ranges, active }),
+        ...(target && target.to <= view.state.doc.length ? [EditorView.scrollIntoView(target.from, { y: 'center' })] : []),
+      ],
+    });
+  }, [view, find?.ranges, find?.active, find?.nav, value]);
+
   return (
     <div className={cn('min-h-0 flex-1 overflow-hidden', className)}>
       <CodeMirror
+        onCreateEditor={setView}
         value={value}
         onChange={onChange}
         readOnly={readOnly}
@@ -231,6 +273,23 @@ export function Markdown({ children, className }: { children: string; className?
 
 // ---- JSON tree viewer
 
+/** Find state for the JSON tree. Indexes in `byPath` are global match indexes. */
+export interface JsonFind {
+  byPath: Map<string, { key: Array<TextMatch & { i: number }>; value: Array<TextMatch & { i: number }> }>;
+  ancestors: Set<string>;
+  active: number;
+  /** Containers above the active match, with the child index that leads to it. */
+  reveal: Map<string, number>;
+  /** Changes when the query or the active match changes. */
+  nav: number;
+}
+
+const JsonFindContext = createContext<JsonFind | null>(null);
+
+function localActive(list: Array<{ i: number }> | undefined, active: number): number {
+  return list ? list.findIndex(m => m.i === active) : -1;
+}
+
 function JsonNode({
   k,
   v,
@@ -249,10 +308,19 @@ function JsonNode({
   const isObj = v !== null && typeof v === 'object';
   const [open, setOpen] = useState(depth < defaultOpen);
   const [limit, setLimit] = useState(200);
+  const find = useContext(JsonFindContext);
+  const hit = find?.byPath.get(path);
+  const mustOpen = !!find?.ancestors.has(path);
+  const revealIndex = find?.reveal.get(path);
+  useEffect(() => {
+    if (mustOpen) setOpen(true);
+    if (revealIndex != null && revealIndex >= limit) setLimit(revealIndex + 50);
+    // Open again only when the search moves, so a node can still be collapsed by hand.
+  }, [find?.nav, mustOpen, revealIndex]);
   const key =
     k !== null ? (
       <button className="text-violet-700 hover:underline dark:text-violet-300" title={`Copy path ${path}`} onClick={() => onPath(path)}>
-        {k}
+        <Highlighted text={k} matches={hit?.key} active={localActive(hit?.key, find?.active ?? -1)} scrollKey={find?.nav} />
       </button>
     ) : null;
   if (!isObj) {
@@ -266,7 +334,9 @@ function JsonNode({
       <div className="pl-4 whitespace-pre-wrap break-all">
         {key}
         {key && <span className="text-muted">: </span>}
-        <span className={cls}>{JSON.stringify(v)}</span>
+        <span className={cls}>
+          <Highlighted text={JSON.stringify(v)} matches={hit?.value} active={localActive(hit?.value, find?.active ?? -1)} scrollKey={find?.nav} />
+        </span>
       </div>
     );
   }
@@ -294,7 +364,7 @@ function JsonNode({
               k={ck}
               v={cv}
               depth={depth + 1}
-              path={Array.isArray(v) ? `${path}[${ck}]` : /^[A-Za-z_$][\w$]*$/.test(ck) ? `${path}.${ck}` : `${path}["${ck}"]`}
+              path={childPath(path, ck, Array.isArray(v))}
               onPath={onPath}
               defaultOpen={defaultOpen}
             />
@@ -311,10 +381,22 @@ function JsonNode({
   );
 }
 
-export function JsonTree({ value, onPath, defaultOpen = 2 }: { value: unknown; onPath: (p: string) => void; defaultOpen?: number }) {
+export function JsonTree({
+  value,
+  onPath,
+  defaultOpen = 2,
+  find = null,
+}: {
+  value: unknown;
+  onPath: (p: string) => void;
+  defaultOpen?: number;
+  find?: JsonFind | null;
+}) {
   return (
-    <div className="selectable -ml-4 font-mono text-[12.5px] leading-[1.6]">
-      <JsonNode k={null} v={value} depth={0} path="$" onPath={onPath} defaultOpen={defaultOpen} />
-    </div>
+    <JsonFindContext.Provider value={find}>
+      <div className="selectable -ml-4 font-mono text-[12.5px] leading-[1.6]">
+        <JsonNode k={null} v={value} depth={0} path="$" onPath={onPath} defaultOpen={defaultOpen} />
+      </div>
+    </JsonFindContext.Provider>
   );
 }

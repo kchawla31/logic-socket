@@ -219,3 +219,27 @@ export function byteToCharIndex(text: string, byteOffset: number): number {
   }
   return i;
 }
+
+/** UTF-8 length of a string, for byte offsets into the full body. */
+export function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/** The child index of each container on the way to `path`, so the tree can show rows past its limit. */
+export function revealChain(root: unknown, path: string): Map<string, number> {
+  const out = new Map<string, number>();
+  const token = /\.([A-Za-z_$][\w$]*)|\[(\d+)\]|\["(.*?)"\]/y;
+  token.lastIndex = 1;
+  let at = '$';
+  let cur = root;
+  while (token.lastIndex < path.length && cur !== null && typeof cur === 'object') {
+    const m = token.exec(path);
+    if (!m) break;
+    const isArray = Array.isArray(cur);
+    const key = m[1] ?? m[2] ?? m[3];
+    out.set(at, isArray ? Number(key) : Object.keys(cur).indexOf(key));
+    at = childPath(at, key, isArray);
+    cur = (cur as Record<string, unknown>)[key];
+  }
+  return out;
+}

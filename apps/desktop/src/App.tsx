@@ -1,4 +1,4 @@
-import { Command as CommandIcon, Download, FileCode2, Folder, GitBranch, Layers, Upload, ListChecks, Moon, Network, PanelLeftClose, PanelLeftOpen, Pencil, Plug, Plus, Radio, Send, Settings as SettingsIcon, Sparkles, Trash2, X } from 'lucide-react';
+import { Command as CommandIcon, Download, FileCode2, Folder, GitBranch, Layers, Upload, ListChecks, Moon, Network, PanelLeftClose, PanelLeftOpen, Pencil, Plug, Plus, Radio, Search, Send, Settings as SettingsIcon, Sparkles, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Logo, ThemeSwitch } from './components/Brand';
@@ -17,6 +17,7 @@ import { GitModal } from './views/GitPanel';
 import { CodeModal, ExportModal, ImportModal } from './views/ImportExport';
 import { EnvironmentModal, SettingsModal } from './views/Modals';
 import { RequestView } from './views/RequestView';
+import { FIND_IN_RESPONSE_EVENT } from './views/ResponsePane';
 import { RunnerView } from './views/RunnerView';
 import { Sidebar } from './views/Sidebar';
 
@@ -309,6 +310,14 @@ function Shell() {
     const cmds: Command[] = [
       { id: 'new-req', group: 'Actions', label: 'New HTTP request', icon: <Plus className="size-4" />, hint: <Kbd>{modKey()} N</Kbd>, run: newRequest },
       { id: 'toggle-sidebar', group: 'View', label: 'Toggle sidebar', icon: <PanelLeftClose className="size-4" />, hint: <Kbd>{modKey()} B</Kbd>, run: toggleSidebar },
+      {
+        id: 'find-response',
+        group: 'View',
+        label: 'Find in response',
+        icon: <Search className="size-4" />,
+        keywords: 'search body text',
+        run: () => window.dispatchEvent(new Event(FIND_IN_RESPONSE_EVENT)),
+      },
       {
         id: 'new-mcp',
         group: 'Actions',
