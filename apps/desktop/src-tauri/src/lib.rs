@@ -443,6 +443,16 @@ const DISPLAY_BODY_LIMIT: usize = 128 * 1024;
 const DISPLAY_IMAGE_LIMIT: usize = 1536 * 1024;
 /// One part of the full body when the user opens it. The window never receives the whole file.
 const BODY_PAGE: usize = 96 * 1024;
+/// Chunk size for scanning large response bodies off the main thread.
+const FIND_CHUNK: usize = 1024 * 1024;
+/// Overlap between adjacent scan chunks so matches straddling a chunk boundary are found.
+/// Known limit: a single match longer than `FIND_OVERLAP` (64 KiB) that straddles a chunk
+/// boundary can be missed.
+const FIND_OVERLAP: usize = 64 * 1024;
+/// Context bytes requested before a match when building the returned page.
+const FIND_PAGE_CONTEXT: u64 = 256;
+/// Maximum compiled regex size for full-body scans.
+const FIND_REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -732,6 +742,381 @@ fn read_page_file(path: &std::path::Path, mut offset: u64) -> CmdResult<(u64, u6
     buf.truncate(got);
     let (start, next, text) = page_from_bytes(&buf, offset - back);
     Ok((back + start, back + next, text, total))
+}
+
+/// One full-body search hit together with the page to load and UTF-16 indices in that page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FindHit {
+    offset: u64,
+    end: u64,
+    page_offset: u64,
+    char_index: u32,
+    char_end: u32,
+}
+
+enum FindSource {
+    File(std::path::PathBuf),
+    Memory(Vec<u8>),
+}
+
+/// Search the full response body off the main thread so multi-GB bodies never freeze the window.
+#[tauri::command]
+async fn response_find(
+    state: State<'_, AppState>,
+    id: String,
+    pattern: String,
+    case_sensitive: bool,
+    from: u64,
+    backwards: bool,
+) -> CmdResult<Option<FindHit>> {
+    let source = resolve_find_source(&state, &id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        find_in_source(&source, &pattern, case_sensitive, from, backwards)
+    })
+    .await
+    .map_err(|err| format!("search task failed: {err}"))?
+}
+
+fn resolve_find_source(state: &AppState, id: &str) -> CmdResult<FindSource> {
+    let doc = response_doc(state, id)?;
+    missing_body(&doc)?;
+    if let Some(path) = &doc.body_path
+        && std::path::Path::new(path).is_file()
+    {
+        return Ok(FindSource::File(std::path::PathBuf::from(path)));
+    }
+    let bytes = state.engine.response_body(&doc);
+    if doc.bytes > 0 && bytes.is_empty() {
+        return Err("The full response body is missing. Send the request again.".into());
+    }
+    Ok(FindSource::Memory(bytes))
+}
+
+fn compile_find_regex(pattern: &str, case_sensitive: bool) -> CmdResult<regex::bytes::Regex> {
+    regex::bytes::RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .multi_line(true)
+        .size_limit(FIND_REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|_| "That search pattern isn't supported for the full response.".to_string())
+}
+
+fn find_in_source(
+    source: &FindSource,
+    pattern: &str,
+    case_sensitive: bool,
+    from: u64,
+    backwards: bool,
+) -> CmdResult<Option<FindHit>> {
+    if pattern.is_empty() {
+        return Ok(None);
+    }
+    let re = compile_find_regex(pattern, case_sensitive)?;
+    let found = match source {
+        FindSource::Memory(bytes) => {
+            if backwards {
+                scan_bytes_backward(bytes, &re, from, FIND_CHUNK, FIND_OVERLAP)
+            } else {
+                scan_bytes_forward(bytes, &re, from)
+            }
+        }
+        FindSource::File(path) => {
+            if backwards {
+                scan_file_backward(path, &re, from, FIND_CHUNK, FIND_OVERLAP)?
+            } else {
+                scan_file_forward(path, &re, from, FIND_CHUNK, FIND_OVERLAP)?
+            }
+        }
+    };
+    let Some((hit_start, hit_end)) = found else {
+        return Ok(None);
+    };
+    build_find_hit(source, hit_start, hit_end).map(Some)
+}
+
+fn scan_bytes_forward(bytes: &[u8], re: &regex::bytes::Regex, from: u64) -> Option<(u64, u64)> {
+    let total = bytes.len() as u64;
+    if from >= total {
+        return None;
+    }
+    re.find_at(bytes, from as usize)
+        .map(|m| (m.start() as u64, m.end() as u64))
+}
+
+/// Find the last match in `buf` whose start is `>= win_start` and whose end is `<= win_end`.
+/// `buf` starts at absolute byte offset `buf_start` (with optional context bytes around
+/// `[win_start, win_end)` so `^`, `$` and `\b` anchors inspect neighboring bytes).
+fn last_match_in_window(
+    buf: &[u8],
+    buf_start: u64,
+    win_start: u64,
+    win_end: u64,
+    re: &regex::bytes::Regex,
+) -> Option<(u64, u64)> {
+    let local_limit = ((win_end - buf_start) as usize).min(buf.len());
+    let mut pos = (win_start - buf_start) as usize;
+    let mut best = None;
+    while pos <= local_limit {
+        let Some(m) = re.find_at(buf, pos) else {
+            break;
+        };
+        if m.start() > local_limit {
+            break;
+        }
+        if m.end() <= local_limit {
+            best = Some((buf_start + m.start() as u64, buf_start + m.end() as u64));
+            pos = if m.end() > m.start() {
+                m.end()
+            } else {
+                m.end() + 1
+            };
+            continue;
+        }
+        // Match started inside the window but ran past `win_end` (typical of greedy
+        // `\S+` / `.+` / `a+`). Re-match once on the window slice so the longest hit
+        // that ends at or before `local_limit` is taken in one step. Stepping
+        // `pos = m.start() + 1` on the full buffer is O(n^2) per 1 MiB window.
+        //
+        // Truncating to `local_limit` drops `$` / `\b` look-around context at
+        // `win_end`: the extra bytes after the window are no longer visible.
+        if let Some(inner) = re.find_at(&buf[..local_limit], m.start()) {
+            best = Some((
+                buf_start + inner.start() as u64,
+                buf_start + inner.end() as u64,
+            ));
+            pos = if inner.end() > inner.start() {
+                inner.end()
+            } else {
+                inner.end() + 1
+            };
+        } else {
+            // No match in this window is contained in `..=local_limit` at or after
+            // `m.start()`; later starts cannot succeed either.
+            break;
+        }
+    }
+    best
+}
+
+fn scan_bytes_backward(
+    bytes: &[u8],
+    re: &regex::bytes::Regex,
+    from: u64,
+    chunk_size: usize,
+    overlap: usize,
+) -> Option<(u64, u64)> {
+    let total = bytes.len() as u64;
+    let mut win_end = from.min(total);
+    if win_end == 0 {
+        return None;
+    }
+    while win_end > 0 {
+        let win_start = win_end.saturating_sub(chunk_size as u64);
+        let buf_start = win_start.saturating_sub(4);
+        let buf_end = (win_end + 4).min(total);
+        let buf = &bytes[buf_start as usize..buf_end as usize];
+        let best = last_match_in_window(buf, buf_start, win_start, win_end, re);
+        if win_start == 0 {
+            return best;
+        }
+        let next_win_end = (win_start + overlap as u64).min(win_end - 1);
+        if let Some((start, end)) = best
+            && (start >= win_start + 4 || end > next_win_end)
+        {
+            return Some((start, end));
+        }
+        win_end = next_win_end;
+    }
+    None
+}
+
+fn read_up_to(file: &mut std::fs::File, buf: &mut Vec<u8>, max_bytes: usize) -> CmdResult<bool> {
+    let start_len = buf.len();
+    buf.resize(start_len + max_bytes, 0);
+    let mut got = 0;
+    let mut eof = false;
+    while got < max_bytes {
+        match std::io::Read::read(file, &mut buf[start_len + got..start_len + max_bytes]) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => got += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("could not read the response: {err}")),
+        }
+    }
+    buf.truncate(start_len + got);
+    Ok(eof)
+}
+
+fn scan_file_forward(
+    path: &std::path::Path,
+    re: &regex::bytes::Regex,
+    from: u64,
+    chunk_size: usize,
+    overlap: usize,
+) -> CmdResult<Option<(u64, u64)>> {
+    let mut file =
+        std::fs::File::open(path).map_err(|err| format!("could not read the response: {err}"))?;
+    let total = file
+        .metadata()
+        .map_err(|err| format!("could not read the response: {err}"))?
+        .len();
+    if from >= total {
+        return Ok(None);
+    }
+
+    let mut search_from = from;
+    let mut buf_start = search_from.saturating_sub(4);
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(buf_start))
+        .map_err(|err| format!("could not read the response: {err}"))?;
+    let mut buf = Vec::with_capacity(chunk_size + 4);
+
+    loop {
+        let target_end = (search_from + chunk_size as u64).min(total);
+        let cur_end = buf_start + buf.len() as u64;
+        let need = target_end.saturating_sub(cur_end) as usize;
+        let eof = if need > 0 {
+            read_up_to(&mut file, &mut buf, need)?
+        } else {
+            false
+        };
+        let buf_end = buf_start + buf.len() as u64;
+        let reached_end = eof || buf_end >= total;
+
+        let local_start = (search_from - buf_start) as usize;
+        let next_search_from = buf_end.saturating_sub(overlap as u64).max(search_from + 1);
+        if local_start <= buf.len()
+            && let Some(m) = re.find_at(&buf, local_start)
+        {
+            let abs_start = buf_start + m.start() as u64;
+            let abs_end = buf_start + m.end() as u64;
+            if reached_end || abs_end + 4 <= buf_end || abs_start < next_search_from {
+                return Ok(Some((abs_start, abs_end)));
+            }
+        }
+
+        if reached_end {
+            return Ok(None);
+        }
+
+        let next_buf_start = next_search_from.saturating_sub(4);
+        if next_buf_start > buf_start {
+            let drop_len = (next_buf_start - buf_start) as usize;
+            if drop_len >= buf.len() {
+                buf.clear();
+                std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(next_buf_start))
+                    .map_err(|err| format!("could not read the response: {err}"))?;
+            } else {
+                buf.drain(..drop_len);
+            }
+            buf_start = next_buf_start;
+        }
+        search_from = next_search_from;
+    }
+}
+
+fn scan_file_backward(
+    path: &std::path::Path,
+    re: &regex::bytes::Regex,
+    from: u64,
+    chunk_size: usize,
+    overlap: usize,
+) -> CmdResult<Option<(u64, u64)>> {
+    let mut file =
+        std::fs::File::open(path).map_err(|err| format!("could not read the response: {err}"))?;
+    let total = file
+        .metadata()
+        .map_err(|err| format!("could not read the response: {err}"))?
+        .len();
+    let mut win_end = from.min(total);
+    if win_end == 0 {
+        return Ok(None);
+    }
+
+    let mut buf = Vec::with_capacity(chunk_size + 8);
+    while win_end > 0 {
+        let win_start = win_end.saturating_sub(chunk_size as u64);
+        let buf_start = win_start.saturating_sub(4);
+        let buf_end = (win_end + 4).min(total);
+        buf.clear();
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(buf_start))
+            .map_err(|err| format!("could not read the response: {err}"))?;
+        read_up_to(&mut file, &mut buf, (buf_end - buf_start) as usize)?;
+        let actual_win_end = win_end.min(buf_start + buf.len() as u64);
+        let best = if win_start <= actual_win_end {
+            last_match_in_window(&buf, buf_start, win_start, actual_win_end, re)
+        } else {
+            None
+        };
+        if win_start == 0 {
+            return Ok(best);
+        }
+        let next_win_end = (win_start + overlap as u64).min(win_end - 1);
+        if let Some((start, end)) = best
+            && (start >= win_start + 4 || end > next_win_end)
+        {
+            return Ok(Some((start, end)));
+        }
+        win_end = next_win_end;
+    }
+    Ok(None)
+}
+
+fn find_page(source: &FindSource, offset: u64) -> CmdResult<(u64, u64, String)> {
+    match source {
+        FindSource::File(path) => {
+            let (start, next, text, _total) = read_page_file(path, offset)?;
+            Ok((start, next, text))
+        }
+        FindSource::Memory(bytes) => Ok(page_from_bytes(bytes, offset)),
+    }
+}
+
+fn utf16_offset(text: &str, byte_offset: usize) -> u32 {
+    let mut boundary = byte_offset.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    text[..boundary].encode_utf16().count() as u32
+}
+
+fn page_char_range(start: u64, next: u64, text: &str, hit_start: u64, hit_end: u64) -> (u32, u32) {
+    let text_utf16_len = text.encode_utf16().count() as u32;
+    let page_bytes = next.saturating_sub(start) as usize;
+    if page_bytes == text.len() {
+        let rel_start = hit_start.saturating_sub(start) as usize;
+        let rel_end = hit_end.min(next).saturating_sub(start) as usize;
+        (utf16_offset(text, rel_start), utf16_offset(text, rel_end))
+    } else {
+        // `lossy_prefix` replaced one leading invalid byte with U+FFFD.
+        let char_index = if hit_start <= start {
+            0
+        } else {
+            text_utf16_len
+        };
+        let char_end = if hit_end <= start { 0 } else { text_utf16_len };
+        (char_index, char_end)
+    }
+}
+
+fn build_find_hit(source: &FindSource, hit_start: u64, hit_end: u64) -> CmdResult<FindHit> {
+    let first = find_page(source, hit_start.saturating_sub(FIND_PAGE_CONTEXT))?;
+    let (page_offset, next, text) = if hit_start >= first.0 && hit_start < first.1 {
+        first
+    } else {
+        find_page(source, hit_start)?
+    };
+    let (char_index, char_end) = page_char_range(page_offset, next, &text, hit_start, hit_end);
+    Ok(FindHit {
+        offset: hit_start,
+        end: hit_end,
+        page_offset,
+        char_index,
+        char_end,
+    })
 }
 
 /// Open an image body in the default app. Text bodies are read with `response_slice`.
@@ -1385,6 +1770,7 @@ pub fn build<R: tauri::Runtime>(builder: tauri::Builder<R>, engine: Engine) -> t
             response_save,
             response_open,
             response_slice,
+            response_find,
             response_copy_text,
             response_clear,
             env_list,
@@ -1627,5 +2013,645 @@ mod response_display {
         assert_eq!(next, bytes.len() as u64);
         assert!(start < next);
         assert!(text.ends_with('é'));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use base64::Engine as _;
+    use lsock_core::Response;
+    use lsock_engine::Engine;
+    use serde_json::{Value, json};
+    use tauri::WebviewWindowBuilder;
+    use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::webview::InvokeRequest;
+
+    use super::{
+        AppState, BODY_PAGE, FIND_CHUNK, FindSource, build, connect_events, find_in_source,
+    };
+    use tauri::Manager as _;
+
+    struct FindHarness {
+        app: tauri::App<tauri::test::MockRuntime>,
+        w: tauri::WebviewWindow<tauri::test::MockRuntime>,
+    }
+
+    impl FindHarness {
+        fn new() -> Self {
+            let app = build(mock_builder(), Engine::in_memory())
+                .build(mock_context(noop_assets()))
+                .unwrap();
+            connect_events(&app);
+            let w = WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .unwrap();
+            Self { app, w }
+        }
+
+        fn insert_memory_response(&self, bytes: &[u8]) -> String {
+            let doc = self
+                .app
+                .state::<AppState>()
+                .engine
+                .store
+                .insert(
+                    None,
+                    Response {
+                        content_type: "text/plain".into(),
+                        body_b64: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                        bytes: bytes.len() as u64,
+                        ..Response::default()
+                    },
+                )
+                .unwrap();
+            doc.meta.id
+        }
+
+        fn insert_file_response(&self, path: &std::path::Path, bytes_len: u64) -> String {
+            let doc = self
+                .app
+                .state::<AppState>()
+                .engine
+                .store
+                .insert(
+                    None,
+                    Response {
+                        content_type: "text/plain".into(),
+                        body_path: Some(path.to_string_lossy().into_owned()),
+                        bytes: bytes_len,
+                        ..Response::default()
+                    },
+                )
+                .unwrap();
+            doc.meta.id
+        }
+
+        fn call(&self, cmd: &str, args: Value) -> Result<Value, Value> {
+            get_ipc_response(
+                &self.w,
+                InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: "tauri://localhost".parse().unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .map(|b| b.deserialize::<Value>().unwrap())
+        }
+
+        fn ok(&self, cmd: &str, args: Value) -> Value {
+            self.call(cmd, args)
+                .unwrap_or_else(|e| panic!("{cmd} failed: {e}"))
+        }
+    }
+
+    fn utf16_slice(text: &str, start: u32, end: u32) -> String {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        String::from_utf16(&units[start as usize..end as usize]).unwrap()
+    }
+
+    #[test]
+    fn response_find_forward_backward_memory_and_file() {
+        // 1. In-memory forward and backward find (through the async Tauri command).
+        let h = FindHarness::new();
+        let mem_body = b"alpha needle beta needle gamma needle delta";
+        let mem_id = h.insert_memory_response(mem_body);
+
+        let first = h.ok(
+            "response_find",
+            json!({
+                "id": mem_id,
+                "pattern": "needle",
+                "caseSensitive": true,
+                "from": 0,
+                "backwards": false,
+            }),
+        );
+        assert_eq!(first["offset"], 6);
+        assert_eq!(first["end"], 12);
+
+        let second = h.ok(
+            "response_find",
+            json!({
+                "id": mem_id,
+                "pattern": "needle",
+                "caseSensitive": true,
+                "from": 12,
+                "backwards": false,
+            }),
+        );
+        assert_eq!(second["offset"], 18);
+        assert_eq!(second["end"], 24);
+
+        let third = h.ok(
+            "response_find",
+            json!({
+                "id": mem_id,
+                "pattern": "needle",
+                "caseSensitive": true,
+                "from": 24,
+                "backwards": false,
+            }),
+        );
+        assert_eq!(third["offset"], 31);
+        assert_eq!(third["end"], 37);
+
+        let none_after = h.ok(
+            "response_find",
+            json!({
+                "id": mem_id,
+                "pattern": "needle",
+                "caseSensitive": true,
+                "from": 37,
+                "backwards": false,
+            }),
+        );
+        assert!(none_after.is_null());
+
+        let back_last = h.ok(
+            "response_find",
+            json!({
+                "id": mem_id,
+                "pattern": "needle",
+                "caseSensitive": true,
+                "from": mem_body.len(),
+                "backwards": true,
+            }),
+        );
+        assert_eq!(back_last["offset"], 31);
+        assert_eq!(back_last["end"], 37);
+
+        let back_mid = h.ok(
+            "response_find",
+            json!({
+                "id": mem_id,
+                "pattern": "needle",
+                "caseSensitive": true,
+                "from": 31,
+                "backwards": true,
+            }),
+        );
+        assert_eq!(back_mid["offset"], 18);
+        assert_eq!(back_mid["end"], 24);
+
+        let back_first = h.ok(
+            "response_find",
+            json!({
+                "id": mem_id,
+                "pattern": "needle",
+                "caseSensitive": true,
+                "from": 18,
+                "backwards": true,
+            }),
+        );
+        assert_eq!(back_first["offset"], 6);
+        assert_eq!(back_first["end"], 12);
+
+        let back_none = h.ok(
+            "response_find",
+            json!({
+                "id": mem_id,
+                "pattern": "needle",
+                "caseSensitive": true,
+                "from": 6,
+                "backwards": true,
+            }),
+        );
+        assert!(back_none.is_null());
+
+        // 2. Temp file larger than 2 * FIND_CHUNK: forward and backward across chunks via IPC.
+        let total = FIND_CHUNK * 2 + 128 * 1024;
+        let mut file_bytes = vec![b'a'; total];
+        let pos1 = 500usize;
+        let pos2 = FIND_CHUNK + 20_000;
+        let pos3 = FIND_CHUNK * 2 + 100_000;
+        file_bytes[pos1..pos1 + 6].copy_from_slice(b"MARKER");
+        file_bytes[pos2..pos2 + 6].copy_from_slice(b"MARKER");
+        file_bytes[pos3..pos3 + 6].copy_from_slice(b"MARKER");
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&file_bytes).unwrap();
+        tmp.flush().unwrap();
+        let file_id = h.insert_file_response(tmp.path(), file_bytes.len() as u64);
+
+        let f1 = h.ok(
+            "response_find",
+            json!({
+                "id": file_id,
+                "pattern": "MARKER",
+                "caseSensitive": true,
+                "from": 0,
+                "backwards": false,
+            }),
+        );
+        assert_eq!(f1["offset"], pos1 as u64);
+        assert_eq!(f1["end"], (pos1 + 6) as u64);
+
+        let f2 = h.ok(
+            "response_find",
+            json!({
+                "id": file_id,
+                "pattern": "MARKER",
+                "caseSensitive": true,
+                "from": pos1 + 6,
+                "backwards": false,
+            }),
+        );
+        assert_eq!(f2["offset"], pos2 as u64);
+        assert_eq!(f2["end"], (pos2 + 6) as u64);
+
+        let f3 = h.ok(
+            "response_find",
+            json!({
+                "id": file_id,
+                "pattern": "MARKER",
+                "caseSensitive": true,
+                "from": pos2 + 6,
+                "backwards": false,
+            }),
+        );
+        assert_eq!(f3["offset"], pos3 as u64);
+        assert_eq!(f3["end"], (pos3 + 6) as u64);
+
+        let f_none = h.ok(
+            "response_find",
+            json!({
+                "id": file_id,
+                "pattern": "MARKER",
+                "caseSensitive": true,
+                "from": pos3 + 6,
+                "backwards": false,
+            }),
+        );
+        assert!(f_none.is_null());
+
+        // Backward walk across chunks from EOF.
+        let b3 = h.ok(
+            "response_find",
+            json!({
+                "id": file_id,
+                "pattern": "MARKER",
+                "caseSensitive": true,
+                "from": total,
+                "backwards": true,
+            }),
+        );
+        assert_eq!(b3["offset"], pos3 as u64);
+
+        let b2 = h.ok(
+            "response_find",
+            json!({
+                "id": file_id,
+                "pattern": "MARKER",
+                "caseSensitive": true,
+                "from": pos3,
+                "backwards": true,
+            }),
+        );
+        assert_eq!(b2["offset"], pos2 as u64);
+
+        let b1 = h.ok(
+            "response_find",
+            json!({
+                "id": file_id,
+                "pattern": "MARKER",
+                "caseSensitive": true,
+                "from": pos2,
+                "backwards": true,
+            }),
+        );
+        assert_eq!(b1["offset"], pos1 as u64);
+
+        let b_none = h.ok(
+            "response_find",
+            json!({
+                "id": file_id,
+                "pattern": "MARKER",
+                "caseSensitive": true,
+                "from": pos1,
+                "backwards": true,
+            }),
+        );
+        assert!(b_none.is_null());
+    }
+
+    #[test]
+    fn response_find_chunk_boundary_multibyte_and_errors() {
+        // 1. Match straddling a chunk boundary in a file > 2 * FIND_CHUNK (forward & backward).
+        let total = FIND_CHUNK * 2 + 64 * 1024;
+        let mut bytes = vec![b'x'; total];
+        let straddle_word = "héllo";
+        let straddle_bytes = straddle_word.as_bytes(); // 6 bytes: h + \xc3\xa9 + llo
+        // Place "héllo" right across the first FIND_CHUNK boundary so `é` itself straddles it.
+        let fwd_boundary = FIND_CHUNK - 2;
+        bytes[fwd_boundary..fwd_boundary + straddle_bytes.len()].copy_from_slice(straddle_bytes);
+        // Also place one across the backward chunk boundary `total - FIND_CHUNK`.
+        let bwd_boundary = total - FIND_CHUNK - 2;
+        bytes[bwd_boundary..bwd_boundary + straddle_bytes.len()].copy_from_slice(straddle_bytes);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let file_source = FindSource::File(tmp.path().to_path_buf());
+
+        // Forward find across FIND_CHUNK boundary.
+        let hit_fwd = find_in_source(&file_source, "héllo", true, 0, false)
+            .unwrap()
+            .expect("should find match straddling forward chunk boundary");
+        assert_eq!(hit_fwd.offset, fwd_boundary as u64);
+        assert_eq!(hit_fwd.end, (fwd_boundary + straddle_bytes.len()) as u64);
+        assert_eq!(
+            std::str::from_utf8(&bytes[hit_fwd.offset as usize..hit_fwd.end as usize]),
+            Ok("héllo")
+        );
+
+        // Backward find across backward chunk boundary (`total - FIND_CHUNK`).
+        let hit_bwd = find_in_source(&file_source, "héllo", true, total as u64, true)
+            .unwrap()
+            .expect("should find match straddling backward chunk boundary");
+        assert_eq!(hit_bwd.offset, bwd_boundary as u64);
+        assert_eq!(hit_bwd.end, (bwd_boundary + straddle_bytes.len()) as u64);
+        assert_eq!(
+            std::str::from_utf8(&bytes[hit_bwd.offset as usize..hit_bwd.end as usize]),
+            Ok("héllo")
+        );
+
+        // 2. Multibyte UTF-8 (`héllo` + 4-byte emoji) gives offsets on character boundaries.
+        let utf8_text = "😀café héllo world";
+        let mem_source = FindSource::Memory(utf8_text.as_bytes().to_vec());
+        let mb_hit = find_in_source(&mem_source, "héllo", true, 0, false)
+            .unwrap()
+            .expect("should find héllo");
+        assert!(utf8_text.is_char_boundary(mb_hit.offset as usize));
+        assert!(utf8_text.is_char_boundary(mb_hit.end as usize));
+        assert_eq!(
+            &utf8_text[mb_hit.offset as usize..mb_hit.end as usize],
+            "héllo"
+        );
+        assert_eq!(mb_hit.end - mb_hit.offset, 6);
+        assert_eq!(mb_hit.char_end - mb_hit.char_index, 5);
+
+        // 3. `from` at or past the end returns None (memory and file).
+        let mem_len = utf8_text.len() as u64;
+        assert_eq!(
+            find_in_source(&mem_source, "héllo", true, mem_len, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_in_source(&mem_source, "héllo", true, mem_len + 100, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_in_source(&file_source, "héllo", true, total as u64, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_in_source(&file_source, "héllo", true, total as u64 + 500, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_in_source(&mem_source, "héllo", true, 0, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_in_source(&file_source, "héllo", true, 0, true).unwrap(),
+            None
+        );
+
+        // 4. Invalid regex pattern (and unsupported lookbehind) returns Err.
+        let err = find_in_source(&mem_source, "(unclosed", true, 0, false).unwrap_err();
+        assert_eq!(
+            err,
+            "That search pattern isn't supported for the full response."
+        );
+        let lookbehind_err = find_in_source(&file_source, "(?<=a)b", true, 0, false).unwrap_err();
+        assert_eq!(
+            lookbehind_err,
+            "That search pattern isn't supported for the full response."
+        );
+
+        // 5. Case-insensitive flag works (ASCII and Unicode).
+        assert_eq!(
+            find_in_source(&mem_source, "HÉLLO", true, 0, false).unwrap(),
+            None
+        );
+        let ci_hit = find_in_source(&mem_source, "HÉLLO", false, 0, false)
+            .unwrap()
+            .expect("case-insensitive search should match héllo");
+        assert_eq!(ci_hit.offset, mb_hit.offset);
+        assert_eq!(ci_hit.end, mb_hit.end);
+
+        let ci_file_hit = find_in_source(&file_source, "HÉLLO", false, 0, false)
+            .unwrap()
+            .expect("case-insensitive file search should match héllo");
+        assert_eq!(ci_file_hit.offset, fwd_boundary as u64);
+
+        // 6. Missing body error matches `response_slice` (both missing file and empty inline body).
+        let h = FindHarness::new();
+        let missing_path = std::env::temp_dir().join("lsock-definitely-missing-body-file.bin");
+        let _ = std::fs::remove_file(&missing_path);
+        let missing_file_id = h.insert_file_response(&missing_path, 42);
+        let err_file = h
+            .call(
+                "response_find",
+                json!({
+                    "id": missing_file_id,
+                    "pattern": "x",
+                    "caseSensitive": true,
+                    "from": 0,
+                    "backwards": false,
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err_file
+                .as_str()
+                .unwrap_or("")
+                .contains("The full response is not on disk")
+        );
+
+        let missing_inline_doc = h
+            .app
+            .state::<AppState>()
+            .engine
+            .store
+            .insert(
+                None,
+                Response {
+                    content_type: "text/plain".into(),
+                    body_b64: None,
+                    body_path: None,
+                    bytes: 42,
+                    ..Response::default()
+                },
+            )
+            .unwrap();
+        let err_inline = h
+            .call(
+                "response_find",
+                json!({
+                    "id": missing_inline_doc.meta.id,
+                    "pattern": "x",
+                    "caseSensitive": true,
+                    "from": 0,
+                    "backwards": false,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_inline.as_str().unwrap_or(""),
+            "The full response body is missing. Send the request again."
+        );
+    }
+
+    #[test]
+    fn response_find_char_index_matches_slice() {
+        let h = FindHarness::new();
+
+        // Helper verifying FindHit's pageOffset/charIndex/charEnd agree with response_slice.
+        let assert_agrees =
+            |id: &str, pattern: &str, from: u64, backwards: bool, expected: &str| {
+                let hit = h.ok(
+                    "response_find",
+                    json!({
+                        "id": id,
+                        "pattern": pattern,
+                        "caseSensitive": true,
+                        "from": from,
+                        "backwards": backwards,
+                    }),
+                );
+                assert!(!hit.is_null(), "expected match for {pattern}");
+                let page_offset = hit["pageOffset"].as_u64().unwrap();
+                let char_index = hit["charIndex"].as_u64().unwrap() as u32;
+                let char_end = hit["charEnd"].as_u64().unwrap() as u32;
+                let page = h.ok("response_slice", json!({ "id": id, "offset": page_offset }));
+                assert_eq!(page["offset"].as_u64().unwrap(), page_offset);
+                let text = page["text"].as_str().unwrap();
+                assert_eq!(utf16_slice(text, char_index, char_end), expected);
+                hit
+            };
+
+        // 1. Plain body with multibyte UTF-8 & 4-byte emoji before the hit (memory and file).
+        let mut plain = String::new();
+        for _ in 0..100 {
+            plain.push_str("😀é");
+        }
+        plain.push_str("FINDME_héllo_end");
+        let plain_bytes = plain.as_bytes();
+        let plain_mem_id = h.insert_memory_response(plain_bytes);
+        assert_agrees(&plain_mem_id, "FINDME_héllo", 0, false, "FINDME_héllo");
+
+        let mut plain_file = tempfile::NamedTempFile::new().unwrap();
+        plain_file.write_all(plain_bytes).unwrap();
+        plain_file.flush().unwrap();
+        let plain_file_id = h.insert_file_response(plain_file.path(), plain_bytes.len() as u64);
+        assert_agrees(&plain_file_id, "FINDME_héllo", 0, false, "FINDME_héllo");
+
+        // 2. Body with an invalid UTF-8 byte between `hit.offset - 256` and `hit.offset`
+        //    (exercises the fallback to `page_offset = hit.offset`).
+        let mut bad = vec![b'a'; 120];
+        bad.push(0xFF); // invalid UTF-8 byte cuts the first page at offset 120
+        bad.extend_from_slice(b"middle_bytes_");
+        let bad_hit_offset = bad.len() as u64;
+        bad.extend_from_slice("héllo_after_bad".as_bytes());
+        bad.extend_from_slice(&vec![b'z'; 300]);
+
+        let bad_mem_id = h.insert_memory_response(&bad);
+        let hit_mem = assert_agrees(&bad_mem_id, "héllo_after_bad", 0, false, "héllo_after_bad");
+        assert_eq!(hit_mem["pageOffset"].as_u64().unwrap(), bad_hit_offset);
+        assert_eq!(hit_mem["charIndex"].as_u64().unwrap(), 0);
+
+        let mut bad_file = tempfile::NamedTempFile::new().unwrap();
+        bad_file.write_all(&bad).unwrap();
+        bad_file.flush().unwrap();
+        let bad_file_id = h.insert_file_response(bad_file.path(), bad.len() as u64);
+        let hit_file = assert_agrees(&bad_file_id, "héllo_after_bad", 0, false, "héllo_after_bad");
+        assert_eq!(hit_file["pageOffset"].as_u64().unwrap(), bad_hit_offset);
+        assert_eq!(hit_file["charIndex"].as_u64().unwrap(), 0);
+
+        // 3. Hit in the last 96 KB (`BODY_PAGE`) of a body larger than `BODY_PAGE`,
+        //    with multibyte characters around `hit.offset - 256` to exercise `char_start` snapping.
+        let mut large = vec![b'a'; BODY_PAGE + 4096];
+        // Put multibyte characters across the context window ~256 bytes before the hit.
+        let ctx_pos = BODY_PAGE + 3500;
+        let ctx = "é😀".repeat(60);
+        large[ctx_pos..ctx_pos + ctx.len()].copy_from_slice(ctx.as_bytes());
+        let tail_hit_pos = BODY_PAGE + 3950;
+        let tail_needle = "TAIL_héllo_HIT";
+        large[tail_hit_pos..tail_hit_pos + tail_needle.len()]
+            .copy_from_slice(tail_needle.as_bytes());
+
+        let large_mem_id = h.insert_memory_response(&large);
+        let tail_mem_hit = assert_agrees(&large_mem_id, tail_needle, 0, false, tail_needle);
+        assert_eq!(
+            tail_mem_hit["offset"].as_u64().unwrap(),
+            tail_hit_pos as u64
+        );
+
+        let mut large_file = tempfile::NamedTempFile::new().unwrap();
+        large_file.write_all(&large).unwrap();
+        large_file.flush().unwrap();
+        let large_file_id = h.insert_file_response(large_file.path(), large.len() as u64);
+        let tail_file_hit = assert_agrees(&large_file_id, tail_needle, 0, false, tail_needle);
+        assert_eq!(
+            tail_file_hit["offset"].as_u64().unwrap(),
+            tail_hit_pos as u64
+        );
+
+        // 4. Match running past the end of BODY_PAGE clamps charEnd to the page's UTF-16 length.
+        let long_run = vec![b'q'; BODY_PAGE + 500];
+        let long_id = h.insert_memory_response(&long_run);
+        let long_hit = h.ok(
+            "response_find",
+            json!({
+                "id": long_id,
+                "pattern": "q+",
+                "caseSensitive": true,
+                "from": 0,
+                "backwards": false,
+            }),
+        );
+        let long_page = h.ok(
+            "response_slice",
+            json!({ "id": long_id, "offset": long_hit["pageOffset"] }),
+        );
+        let long_text = long_page["text"].as_str().unwrap();
+        assert_eq!(long_hit["charIndex"].as_u64().unwrap(), 0);
+        assert_eq!(
+            long_hit["charEnd"].as_u64().unwrap(),
+            long_text.encode_utf16().count() as u64
+        );
+    }
+
+    #[test]
+    fn response_find_backward_greedy_run_is_bounded() {
+        // Backward `\S+` over a temp file > 2 * FIND_CHUNK of one no-whitespace run,
+        // `from` mid-body. Must return a hit ending at or before `from` in bounded
+        // time (the old last_match_in_window retry was O(n^2) per window).
+        let total = FIND_CHUNK * 2 + 128 * 1024;
+        let bytes = vec![b'A'; total];
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let file_source = FindSource::File(tmp.path().to_path_buf());
+        let from = (FIND_CHUNK + 50_000) as u64;
+        let started = std::time::Instant::now();
+        let hit = find_in_source(&file_source, r"\S+", true, from, true)
+            .unwrap()
+            .expect("greedy backward find should hit the run ending at `from`");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "backward greedy scan took {:?}, expected bounded time",
+            started.elapsed()
+        );
+        assert!(hit.end <= from, "hit.end={} > from={}", hit.end, from);
+        assert!(hit.offset < hit.end);
+        assert_eq!(hit.end, from);
     }
 }

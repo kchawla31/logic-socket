@@ -98,6 +98,14 @@ const base = EditorView.theme({
     lineHeight: '1.4',
   },
   '.cm-ls-search-meta.is-error': { color: '#ef4444' },
+  '.cm-ls-find': {
+    backgroundColor: 'color-mix(in oklab, var(--accent) 22%, transparent)',
+    borderRadius: '2px',
+  },
+  '.cm-ls-find-active': {
+    backgroundColor: 'color-mix(in oklab, var(--accent) 55%, transparent)',
+    outline: '1px solid var(--accent)',
+  },
   '.cm-ls-var': {
     backgroundColor: 'rgb(16 185 129 / 0.2)',
     color: 'light-dark(#047857, #6ee7b7)',
