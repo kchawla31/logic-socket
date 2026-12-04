@@ -604,19 +604,12 @@ fn human_size(n: u64) -> String {
 /// Copy the full body into Downloads and return that path. The bytes stay out of the window.
 #[tauri::command]
 fn response_save(state: State<'_, AppState>, id: String) -> CmdResult<String> {
-    let doc = response_doc(&state, &id)?;
-    missing_body(&doc)?;
+    let (doc, source) = body_source(&state, &id)?;
     let name = download_name(&doc);
-    if let Some(path) = &doc.body_path
-        && std::path::Path::new(path).is_file()
-    {
-        return sync::copy_download(&name, std::path::Path::new(path));
+    match source {
+        BodySource::File(path) => sync::copy_download(&name, &path),
+        BodySource::Memory(bytes) => sync::write_download(&name, &bytes),
     }
-    let bytes = state.engine.response_body(&doc);
-    if doc.bytes > 0 && bytes.is_empty() {
-        return Err("The full response body is missing. Send the request again.".into());
-    }
-    sync::write_download(&name, &bytes)
 }
 
 /// One part of a saved body. `next_offset` is where the following part starts.
@@ -632,20 +625,8 @@ struct BodyPage {
 /// Read one part of the full body. A large file is seeked, not loaded into the window.
 #[tauri::command]
 fn response_slice(state: State<'_, AppState>, id: String, offset: u64) -> CmdResult<BodyPage> {
-    let doc = response_doc(&state, &id)?;
-    missing_body(&doc)?;
-    let (offset, next_offset, text, total) = if let Some(path) = &doc.body_path
-        && std::path::Path::new(path).is_file()
-    {
-        read_page_file(std::path::Path::new(path), offset)?
-    } else {
-        let bytes = state.engine.response_body(&doc);
-        if doc.bytes > 0 && bytes.is_empty() {
-            return Err("The full response body is missing. Send the request again.".into());
-        }
-        let (offset, next, text) = page_from_bytes(&bytes, offset);
-        (offset, next, text, bytes.len() as u64)
-    };
+    let (_, source) = body_source(&state, &id)?;
+    let (offset, next_offset, text, total) = source.page(offset)?;
     Ok(BodyPage {
         offset,
         next_offset,
@@ -713,12 +694,8 @@ fn lossy_prefix(bytes: &[u8]) -> (String, usize) {
 }
 
 fn read_page_file(path: &std::path::Path, mut offset: u64) -> CmdResult<(u64, u64, String, u64)> {
-    let mut file =
-        std::fs::File::open(path).map_err(|err| format!("could not read the response: {err}"))?;
-    let total = file
-        .metadata()
-        .map_err(|err| format!("could not read the response: {err}"))?
-        .len();
+    let mut file = std::fs::File::open(path).map_err(read_err)?;
+    let total = file.metadata().map_err(read_err)?.len();
     if total == 0 {
         return Ok((0, 0, String::new(), 0));
     }
@@ -726,20 +703,9 @@ fn read_page_file(path: &std::path::Path, mut offset: u64) -> CmdResult<(u64, u6
         offset = total.saturating_sub(BODY_PAGE as u64);
     }
     let back = offset.saturating_sub(3);
-    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(back))
-        .map_err(|err| format!("could not read the response: {err}"))?;
-    let want = (offset - back) as usize + BODY_PAGE + 3;
-    let mut buf = vec![0u8; want];
-    let mut got = 0;
-    while got < buf.len() {
-        match std::io::Read::read(&mut file, &mut buf[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("could not read the response: {err}")),
-        }
-    }
-    buf.truncate(got);
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(back)).map_err(read_err)?;
+    let mut buf = Vec::new();
+    read_up_to(&mut file, &mut buf, (offset - back) as usize + BODY_PAGE + 3)?;
     let (start, next, text) = page_from_bytes(&buf, offset - back);
     Ok((back + start, back + next, text, total))
 }
@@ -755,9 +721,68 @@ struct FindHit {
     char_end: u32,
 }
 
-enum FindSource {
+/// Where a saved body lives: a file for large bodies, else bytes from the store.
+enum BodySource {
     File(std::path::PathBuf),
     Memory(Vec<u8>),
+}
+
+impl BodySource {
+    fn len(&self) -> CmdResult<u64> {
+        match self {
+            BodySource::File(path) => Ok(std::fs::metadata(path).map_err(read_err)?.len()),
+            BodySource::Memory(bytes) => Ok(bytes.len() as u64),
+        }
+    }
+
+    /// Bytes `[start, end)`, or fewer when a file is shorter than expected.
+    fn read_range(&self, start: u64, end: u64) -> CmdResult<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            BodySource::File(path) => {
+                let mut file = std::fs::File::open(path).map_err(read_err)?;
+                std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).map_err(read_err)?;
+                let mut buf = Vec::new();
+                read_up_to(&mut file, &mut buf, end.saturating_sub(start) as usize)?;
+                Ok(buf.into())
+            }
+            BodySource::Memory(bytes) => {
+                let end = (end as usize).min(bytes.len());
+                Ok(bytes[(start as usize).min(end)..end].into())
+            }
+        }
+    }
+
+    /// One page of text and the body's total size. See `page_from_bytes`.
+    fn page(&self, offset: u64) -> CmdResult<(u64, u64, String, u64)> {
+        match self {
+            BodySource::File(path) => read_page_file(path, offset),
+            BodySource::Memory(bytes) => {
+                let (start, next, text) = page_from_bytes(bytes, offset);
+                Ok((start, next, text, bytes.len() as u64))
+            }
+        }
+    }
+}
+
+/// The stored response and where its full body is. Errors when the body is gone.
+fn body_source(state: &AppState, id: &str) -> CmdResult<(Doc<Response>, BodySource)> {
+    let doc = response_doc(state, id)?;
+    missing_body(&doc)?;
+    if let Some(path) = &doc.body_path
+        && std::path::Path::new(path).is_file()
+    {
+        let path = std::path::PathBuf::from(path);
+        return Ok((doc, BodySource::File(path)));
+    }
+    let bytes = state.engine.response_body(&doc);
+    if doc.bytes > 0 && bytes.is_empty() {
+        return Err("The full response body is missing. Send the request again.".into());
+    }
+    Ok((doc, BodySource::Memory(bytes)))
+}
+
+fn read_err(err: std::io::Error) -> String {
+    format!("could not read the response: {err}")
 }
 
 /// Search the full response body off the main thread so multi-GB bodies never freeze the window.
@@ -770,27 +795,12 @@ async fn response_find(
     from: u64,
     backwards: bool,
 ) -> CmdResult<Option<FindHit>> {
-    let source = resolve_find_source(&state, &id)?;
+    let (_, source) = body_source(&state, &id)?;
     tauri::async_runtime::spawn_blocking(move || {
         find_in_source(&source, &pattern, case_sensitive, from, backwards)
     })
     .await
     .map_err(|err| format!("search task failed: {err}"))?
-}
-
-fn resolve_find_source(state: &AppState, id: &str) -> CmdResult<FindSource> {
-    let doc = response_doc(state, id)?;
-    missing_body(&doc)?;
-    if let Some(path) = &doc.body_path
-        && std::path::Path::new(path).is_file()
-    {
-        return Ok(FindSource::File(std::path::PathBuf::from(path)));
-    }
-    let bytes = state.engine.response_body(&doc);
-    if doc.bytes > 0 && bytes.is_empty() {
-        return Err("The full response body is missing. Send the request again.".into());
-    }
-    Ok(FindSource::Memory(bytes))
 }
 
 fn compile_find_regex(pattern: &str, case_sensitive: bool) -> CmdResult<regex::bytes::Regex> {
@@ -803,7 +813,7 @@ fn compile_find_regex(pattern: &str, case_sensitive: bool) -> CmdResult<regex::b
 }
 
 fn find_in_source(
-    source: &FindSource,
+    source: &BodySource,
     pattern: &str,
     case_sensitive: bool,
     from: u64,
@@ -813,21 +823,10 @@ fn find_in_source(
         return Ok(None);
     }
     let re = compile_find_regex(pattern, case_sensitive)?;
-    let found = match source {
-        FindSource::Memory(bytes) => {
-            if backwards {
-                scan_bytes_backward(bytes, &re, from, FIND_CHUNK, FIND_OVERLAP)
-            } else {
-                scan_bytes_forward(bytes, &re, from)
-            }
-        }
-        FindSource::File(path) => {
-            if backwards {
-                scan_file_backward(path, &re, from, FIND_CHUNK, FIND_OVERLAP)?
-            } else {
-                scan_file_forward(path, &re, from, FIND_CHUNK, FIND_OVERLAP)?
-            }
-        }
+    let found = if backwards {
+        scan_backward(source, &re, from)?
+    } else {
+        scan_forward(source, &re, from)?
     };
     let Some((hit_start, hit_end)) = found else {
         return Ok(None);
@@ -835,13 +834,70 @@ fn find_in_source(
     build_find_hit(source, hit_start, hit_end).map(Some)
 }
 
-fn scan_bytes_forward(bytes: &[u8], re: &regex::bytes::Regex, from: u64) -> Option<(u64, u64)> {
-    let total = bytes.len() as u64;
-    if from >= total {
-        return None;
+/// First match starting at or after `from`. Reads `FIND_CHUNK` at a time, with 4 bytes of
+/// context before each chunk so `^` and `\b` see the byte before it.
+fn scan_forward(
+    source: &BodySource,
+    re: &regex::bytes::Regex,
+    from: u64,
+) -> CmdResult<Option<(u64, u64)>> {
+    let total = source.len()?;
+    let mut search_from = from;
+    while search_from < total {
+        let buf_start = search_from.saturating_sub(4);
+        let buf = source.read_range(buf_start, (search_from + FIND_CHUNK as u64).min(total))?;
+        let buf_end = buf_start + buf.len() as u64;
+        let reached_end = buf_end >= total || buf_end <= search_from;
+        let next_search_from = buf_end
+            .saturating_sub(FIND_OVERLAP as u64)
+            .max(search_from + 1);
+        if let Some(m) = re.find_at(&buf, (search_from - buf_start) as usize) {
+            let start = buf_start + m.start() as u64;
+            let end = buf_start + m.end() as u64;
+            // A match near the chunk end may continue in the next chunk; the overlap
+            // re-reads it there unless it starts before the overlap.
+            if reached_end || end + 4 <= buf_end || start < next_search_from {
+                return Ok(Some((start, end)));
+            }
+        }
+        if reached_end {
+            return Ok(None);
+        }
+        search_from = next_search_from;
     }
-    re.find_at(bytes, from as usize)
-        .map(|m| (m.start() as u64, m.end() as u64))
+    Ok(None)
+}
+
+/// Last match ending at or before `from`, reading `FIND_CHUNK` windows backwards.
+fn scan_backward(
+    source: &BodySource,
+    re: &regex::bytes::Regex,
+    from: u64,
+) -> CmdResult<Option<(u64, u64)>> {
+    let total = source.len()?;
+    let mut win_end = from.min(total);
+    while win_end > 0 {
+        let win_start = win_end.saturating_sub(FIND_CHUNK as u64);
+        let buf_start = win_start.saturating_sub(4);
+        let buf = source.read_range(buf_start, (win_end + 4).min(total))?;
+        let read_end = win_end.min(buf_start + buf.len() as u64);
+        let best = if win_start <= read_end {
+            last_match_in_window(&buf, buf_start, win_start, read_end, re)
+        } else {
+            None
+        };
+        if win_start == 0 {
+            return Ok(best);
+        }
+        let next_win_end = (win_start + FIND_OVERLAP as u64).min(win_end - 1);
+        if let Some((start, end)) = best
+            && (start >= win_start + 4 || end > next_win_end)
+        {
+            return Ok(Some((start, end)));
+        }
+        win_end = next_win_end;
+    }
+    Ok(None)
 }
 
 /// Find the last match in `buf` whose start is `>= win_start` and whose end is `<= win_end`.
@@ -899,38 +955,7 @@ fn last_match_in_window(
     best
 }
 
-fn scan_bytes_backward(
-    bytes: &[u8],
-    re: &regex::bytes::Regex,
-    from: u64,
-    chunk_size: usize,
-    overlap: usize,
-) -> Option<(u64, u64)> {
-    let total = bytes.len() as u64;
-    let mut win_end = from.min(total);
-    if win_end == 0 {
-        return None;
-    }
-    while win_end > 0 {
-        let win_start = win_end.saturating_sub(chunk_size as u64);
-        let buf_start = win_start.saturating_sub(4);
-        let buf_end = (win_end + 4).min(total);
-        let buf = &bytes[buf_start as usize..buf_end as usize];
-        let best = last_match_in_window(buf, buf_start, win_start, win_end, re);
-        if win_start == 0 {
-            return best;
-        }
-        let next_win_end = (win_start + overlap as u64).min(win_end - 1);
-        if let Some((start, end)) = best
-            && (start >= win_start + 4 || end > next_win_end)
-        {
-            return Some((start, end));
-        }
-        win_end = next_win_end;
-    }
-    None
-}
-
+/// Fill `buf` with up to `max_bytes` more bytes. True when the file ended first.
 fn read_up_to(file: &mut std::fs::File, buf: &mut Vec<u8>, max_bytes: usize) -> CmdResult<bool> {
     let start_len = buf.len();
     buf.resize(start_len + max_bytes, 0);
@@ -944,135 +969,11 @@ fn read_up_to(file: &mut std::fs::File, buf: &mut Vec<u8>, max_bytes: usize) -> 
             }
             Ok(n) => got += n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("could not read the response: {err}")),
+            Err(err) => return Err(read_err(err)),
         }
     }
     buf.truncate(start_len + got);
     Ok(eof)
-}
-
-fn scan_file_forward(
-    path: &std::path::Path,
-    re: &regex::bytes::Regex,
-    from: u64,
-    chunk_size: usize,
-    overlap: usize,
-) -> CmdResult<Option<(u64, u64)>> {
-    let mut file =
-        std::fs::File::open(path).map_err(|err| format!("could not read the response: {err}"))?;
-    let total = file
-        .metadata()
-        .map_err(|err| format!("could not read the response: {err}"))?
-        .len();
-    if from >= total {
-        return Ok(None);
-    }
-
-    let mut search_from = from;
-    let mut buf_start = search_from.saturating_sub(4);
-    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(buf_start))
-        .map_err(|err| format!("could not read the response: {err}"))?;
-    let mut buf = Vec::with_capacity(chunk_size + 4);
-
-    loop {
-        let target_end = (search_from + chunk_size as u64).min(total);
-        let cur_end = buf_start + buf.len() as u64;
-        let need = target_end.saturating_sub(cur_end) as usize;
-        let eof = if need > 0 {
-            read_up_to(&mut file, &mut buf, need)?
-        } else {
-            false
-        };
-        let buf_end = buf_start + buf.len() as u64;
-        let reached_end = eof || buf_end >= total;
-
-        let local_start = (search_from - buf_start) as usize;
-        let next_search_from = buf_end.saturating_sub(overlap as u64).max(search_from + 1);
-        if local_start <= buf.len()
-            && let Some(m) = re.find_at(&buf, local_start)
-        {
-            let abs_start = buf_start + m.start() as u64;
-            let abs_end = buf_start + m.end() as u64;
-            if reached_end || abs_end + 4 <= buf_end || abs_start < next_search_from {
-                return Ok(Some((abs_start, abs_end)));
-            }
-        }
-
-        if reached_end {
-            return Ok(None);
-        }
-
-        let next_buf_start = next_search_from.saturating_sub(4);
-        if next_buf_start > buf_start {
-            let drop_len = (next_buf_start - buf_start) as usize;
-            if drop_len >= buf.len() {
-                buf.clear();
-                std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(next_buf_start))
-                    .map_err(|err| format!("could not read the response: {err}"))?;
-            } else {
-                buf.drain(..drop_len);
-            }
-            buf_start = next_buf_start;
-        }
-        search_from = next_search_from;
-    }
-}
-
-fn scan_file_backward(
-    path: &std::path::Path,
-    re: &regex::bytes::Regex,
-    from: u64,
-    chunk_size: usize,
-    overlap: usize,
-) -> CmdResult<Option<(u64, u64)>> {
-    let mut file =
-        std::fs::File::open(path).map_err(|err| format!("could not read the response: {err}"))?;
-    let total = file
-        .metadata()
-        .map_err(|err| format!("could not read the response: {err}"))?
-        .len();
-    let mut win_end = from.min(total);
-    if win_end == 0 {
-        return Ok(None);
-    }
-
-    let mut buf = Vec::with_capacity(chunk_size + 8);
-    while win_end > 0 {
-        let win_start = win_end.saturating_sub(chunk_size as u64);
-        let buf_start = win_start.saturating_sub(4);
-        let buf_end = (win_end + 4).min(total);
-        buf.clear();
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(buf_start))
-            .map_err(|err| format!("could not read the response: {err}"))?;
-        read_up_to(&mut file, &mut buf, (buf_end - buf_start) as usize)?;
-        let actual_win_end = win_end.min(buf_start + buf.len() as u64);
-        let best = if win_start <= actual_win_end {
-            last_match_in_window(&buf, buf_start, win_start, actual_win_end, re)
-        } else {
-            None
-        };
-        if win_start == 0 {
-            return Ok(best);
-        }
-        let next_win_end = (win_start + overlap as u64).min(win_end - 1);
-        if let Some((start, end)) = best
-            && (start >= win_start + 4 || end > next_win_end)
-        {
-            return Ok(Some((start, end)));
-        }
-        win_end = next_win_end;
-    }
-    Ok(None)
-}
-
-fn find_page(source: &FindSource, offset: u64) -> CmdResult<(u64, u64, String)> {
-    match source {
-        FindSource::File(path) => {
-            let (start, next, text, _total) = read_page_file(path, offset)?;
-            Ok((start, next, text))
-        }
-        FindSource::Memory(bytes) => Ok(page_from_bytes(bytes, offset)),
-    }
 }
 
 fn utf16_offset(text: &str, byte_offset: usize) -> u32 {
@@ -1102,12 +1003,15 @@ fn page_char_range(start: u64, next: u64, text: &str, hit_start: u64, hit_end: u
     }
 }
 
-fn build_find_hit(source: &FindSource, hit_start: u64, hit_end: u64) -> CmdResult<FindHit> {
-    let first = find_page(source, hit_start.saturating_sub(FIND_PAGE_CONTEXT))?;
-    let (page_offset, next, text) = if hit_start >= first.0 && hit_start < first.1 {
-        first
+/// The hit with the page to load: 256 bytes of context above it when that page still
+/// contains it, else the page that starts at the hit.
+fn build_find_hit(source: &BodySource, hit_start: u64, hit_end: u64) -> CmdResult<FindHit> {
+    let (start, next, text, _) = source.page(hit_start.saturating_sub(FIND_PAGE_CONTEXT))?;
+    let (page_offset, next, text) = if hit_start >= start && hit_start < next {
+        (start, next, text)
     } else {
-        find_page(source, hit_start)?
+        let (start, next, text, _) = source.page(hit_start)?;
+        (start, next, text)
     };
     let (char_index, char_end) = page_char_range(page_offset, next, &text, hit_start, hit_end);
     Ok(FindHit {
@@ -1122,26 +1026,17 @@ fn build_find_hit(source: &FindSource, hit_start: u64, hit_end: u64) -> CmdResul
 /// Open an image body in the default app. Text bodies are read with `response_slice`.
 #[tauri::command]
 fn response_open(state: State<'_, AppState>, id: String) -> CmdResult<String> {
-    let doc = response_doc(&state, &id)?;
-    missing_body(&doc)?;
-    let path = if let Some(stored) = &doc.body_path
-        && std::path::Path::new(stored).is_file()
-    {
-        let ext = std::path::Path::new(stored)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        if ext == lsock_engine::body_extension(&doc.content_type) {
-            stored.clone()
-        } else {
-            sync::copy_download(&download_name(&doc), std::path::Path::new(stored))?
+    let (doc, source) = body_source(&state, &id)?;
+    let path = match source {
+        BodySource::File(stored) => {
+            let ext = stored.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext == lsock_engine::body_extension(&doc.content_type) {
+                stored.to_string_lossy().into_owned()
+            } else {
+                sync::copy_download(&download_name(&doc), &stored)?
+            }
         }
-    } else {
-        let bytes = state.engine.response_body(&doc);
-        if doc.bytes > 0 && bytes.is_empty() {
-            return Err("The full response body is missing. Send the request again.".into());
-        }
-        sync::write_download(&download_name(&doc), &bytes)?
+        BodySource::Memory(bytes) => sync::write_download(&download_name(&doc), &bytes)?,
     };
     open_file(&path)?;
     Ok(path)
@@ -2029,7 +1924,7 @@ mod tests {
     use tauri::webview::InvokeRequest;
 
     use super::{
-        AppState, BODY_PAGE, FIND_CHUNK, FindSource, build, connect_events, find_in_source,
+        AppState, BODY_PAGE, FIND_CHUNK, BodySource, build, connect_events, find_in_source,
     };
     use tauri::Manager as _;
 
@@ -2357,7 +2252,7 @@ mod tests {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         tmp.write_all(&bytes).unwrap();
         tmp.flush().unwrap();
-        let file_source = FindSource::File(tmp.path().to_path_buf());
+        let file_source = BodySource::File(tmp.path().to_path_buf());
 
         // Forward find across FIND_CHUNK boundary.
         let hit_fwd = find_in_source(&file_source, "héllo", true, 0, false)
@@ -2383,7 +2278,7 @@ mod tests {
 
         // 2. Multibyte UTF-8 (`héllo` + 4-byte emoji) gives offsets on character boundaries.
         let utf8_text = "😀café héllo world";
-        let mem_source = FindSource::Memory(utf8_text.as_bytes().to_vec());
+        let mem_source = BodySource::Memory(utf8_text.as_bytes().to_vec());
         let mb_hit = find_in_source(&mem_source, "héllo", true, 0, false)
             .unwrap()
             .expect("should find héllo");
@@ -2639,7 +2534,7 @@ mod tests {
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         tmp.write_all(&bytes).unwrap();
         tmp.flush().unwrap();
-        let file_source = FindSource::File(tmp.path().to_path_buf());
+        let file_source = BodySource::File(tmp.path().to_path_buf());
         let from = (FIND_CHUNK + 50_000) as u64;
         let started = std::time::Instant::now();
         let hit = find_in_source(&file_source, r"\S+", true, from, true)

@@ -11,14 +11,11 @@ import {
 import { EditorState, Facet, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import { Decoration, type DecorationSet, EditorView, type Panel, type ViewUpdate } from '@codemirror/view';
 
-export interface FindRange {
-  from: number;
-  to: number;
-}
+import type { TextMatch } from './find';
 
-export interface FindMarksSpec {
+interface FindMarksSpec {
   /** Match ranges in document order. Must already be sorted by `from` (then `to`); RangeSetBuilder throws on unsorted input. */
-  ranges: readonly FindRange[];
+  ranges: readonly TextMatch[];
   /** Index into `ranges` of the active match, or -1 for none. */
   active: number;
 }
