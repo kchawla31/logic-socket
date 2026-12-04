@@ -180,7 +180,7 @@ describe('childPath', () => {
 });
 
 describe('isDescendantPath', () => {
-  it('returns true only when path is strictly inside ancestor at a . or [ boundary', () => {
+  it('returns true only when path is strictly inside ancestor at a dot or bracket boundary', () => {
     expect(isDescendantPath('$.a.b', '$.a')).toBe(true);
     expect(isDescendantPath('$.a[0]', '$.a')).toBe(true);
     expect(isDescendantPath('$.a["x-y"]', '$.a')).toBe(true);
@@ -324,7 +324,7 @@ describe('nextIndex and prevIndex', () => {
 });
 
 describe('clampIndex and handoff', () => {
-  it('clamps active index into [0, total - 1] and returns 0 when empty', () => {
+  it('clamps active index into 0 .. total-1 and returns 0 when empty', () => {
     expect(clampIndex(0, 0)).toBe(0);
     expect(clampIndex(5, 0)).toBe(0);
     expect(clampIndex(-2, 0)).toBe(0);
