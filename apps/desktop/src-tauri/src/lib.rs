@@ -855,7 +855,7 @@ fn last_match_in_window(
     win_end: u64,
     re: &regex::bytes::Regex,
 ) -> Option<(u64, u64)> {
-    let local_limit = (win_end - buf_start) as usize;
+    let local_limit = ((win_end - buf_start) as usize).min(buf.len());
     let mut pos = (win_start - buf_start) as usize;
     let mut best = None;
     while pos <= local_limit {
@@ -872,10 +872,29 @@ fn last_match_in_window(
             } else {
                 m.end() + 1
             };
+            continue;
+        }
+        // Match started inside the window but ran past `win_end` (typical of greedy
+        // `\S+` / `.+` / `a+`). Re-match once on the window slice so the longest hit
+        // that ends at or before `local_limit` is taken in one step. Stepping
+        // `pos = m.start() + 1` on the full buffer is O(n^2) per 1 MiB window.
+        //
+        // Truncating to `local_limit` drops `$` / `\b` look-around context at
+        // `win_end`: the extra bytes after the window are no longer visible.
+        if let Some(inner) = re.find_at(&buf[..local_limit], m.start()) {
+            best = Some((
+                buf_start + inner.start() as u64,
+                buf_start + inner.end() as u64,
+            ));
+            pos = if inner.end() > inner.start() {
+                inner.end()
+            } else {
+                inner.end() + 1
+            };
         } else {
-            // Match started before `local_limit` but extended past it; try after its start
-            // in case a shorter match ends within `..=local_limit`.
-            pos = m.start() + 1;
+            // No match in this window is contained in `..=local_limit` at or after
+            // `m.start()`; later starts cannot succeed either.
+            break;
         }
     }
     best
@@ -2609,5 +2628,31 @@ mod tests {
             long_hit["charEnd"].as_u64().unwrap(),
             long_text.encode_utf16().count() as u64
         );
+    }
+
+    #[test]
+    fn response_find_backward_greedy_run_is_bounded() {
+        // Backward `\S+` over a temp file > 2 * FIND_CHUNK of one no-whitespace run,
+        // `from` mid-body. Must return a hit ending at or before `from` in bounded
+        // time (the old last_match_in_window retry was O(n^2) per window).
+        let total = FIND_CHUNK * 2 + 128 * 1024;
+        let bytes = vec![b'A'; total];
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&bytes).unwrap();
+        tmp.flush().unwrap();
+        let file_source = FindSource::File(tmp.path().to_path_buf());
+        let from = (FIND_CHUNK + 50_000) as u64;
+        let started = std::time::Instant::now();
+        let hit = find_in_source(&file_source, r"\S+", true, from, true)
+            .unwrap()
+            .expect("greedy backward find should hit the run ending at `from`");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "backward greedy scan took {:?}, expected bounded time",
+            started.elapsed()
+        );
+        assert!(hit.end <= from, "hit.end={} > from={}", hit.end, from);
+        assert!(hit.offset < hit.end);
+        assert_eq!(hit.end, from);
     }
 }
