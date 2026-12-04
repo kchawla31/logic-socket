@@ -2623,6 +2623,7 @@ dependencies = [
  "lsock-runner",
  "lsock-templating",
  "prost-reflect",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
